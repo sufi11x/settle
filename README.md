@@ -18,7 +18,14 @@ A minimalist, wallet-style ledger for tracking who owes you and who you owe. Bui
 - App lock with fingerprint, face or phone PIN
 - Reminder notifications: invoices due tomorrow / today / overdue, interest starting
 - Backup to a file (Drive, email, Files) and restore
-- Private: all data stays on the device, no sign-up
+- Optional account (email code sign-in) with cloud sync across devices
+- Shared ledgers: invite someone with an 8-character code; both see one balance; each new entry needs the other person's confirmation (or dispute); confirmed entries are locked
+- Works offline first: data lives on the device and syncs when online
+
+## Backend (Supabase)
+Project `settle` (us-east-1). Tables: `records` (personal sync), `ledgers`, `ledger_entries`; RPCs `join_ledger`, `leave_ledger`.
+All tables use row-level security; shared-entry rules (only the other party can confirm, confirmed entries locked) are enforced by a database trigger.
+Before launch: set the Magic Link and Confirm signup email templates to include `{{ .Token }}`, and configure custom SMTP.
 
 ## Get the APK
 Every push to `main` builds an installable APK with GitHub Actions. Download it from the **Releases** page.

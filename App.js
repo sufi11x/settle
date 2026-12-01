@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
@@ -39,7 +39,10 @@ import {
   deleteReceipt,
   pickLogo,
   shareWorkbook,
+  notifyNow,
 } from './features';
+import { useCloud } from './cloudSync';
+import { countsTowardBalance } from './syncCore';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
 import { Feather, FontAwesome } from '@expo/vector-icons';
@@ -418,11 +421,13 @@ function Main() {
     return () => clearInterval(t);
   }, []);
 
+  // shared-ledger entries waiting for my confirmation (or disputed) don't count yet
+  const effEntries = useMemo(() => entries.filter(countsTowardBalance), [entries]);
   const stats = useMemo(() => {
     const bal = {};
     const last = {};
     const byContact = {};
-    for (const e of entries) {
+    for (const e of effEntries) {
       bal[e.contactId] = (bal[e.contactId] || 0) + (e.type === 'gave' ? e.amount : -e.amount);
       last[e.contactId] = Math.max(last[e.contactId] || 0, e.date);
       (byContact[e.contactId] = byContact[e.contactId] || []).push(e);
@@ -447,7 +452,7 @@ function Main() {
     }
     const main = byCur[settings.currency] || { receive: 0, pay: 0 };
     return { bal, last, receive: main.receive, pay: main.pay, byCur, interest };
-  }, [entries, contacts, now, settings.currency]);
+  }, [effEntries, contacts, now, settings.currency]);
 
   const byId = useMemo(() => Object.fromEntries(contacts.map((c) => [c.id, c])), [contacts]);
   const sorted = useMemo(
@@ -495,13 +500,25 @@ function Main() {
     setContactForm(null);
   };
   const saveEntry = (contactId, type, amount, note, date, editId, photo) => {
+    const lg = contacts.find((c) => c.id === contactId)?.ledger;
     if (editId) {
       const old = entries.find((e) => e.id === editId);
       if (old?.photo && old.photo !== photo) deleteReceipt(old.photo);
-      setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date, photo: photo || null } : e)));
-    } else setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date, photo: photo || null }]);
+      // editing my shared entry sends it back for confirmation
+      const shared = old?.shared ? { ...old.shared, status: 'pending' } : undefined;
+      setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date, photo: photo || null, ...(shared ? { shared } : {}) } : e)));
+    } else {
+      const shared = lg ? { shared: { ledgerId: lg.id, by: 'me', status: 'pending' } } : {};
+      setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date, photo: photo || null, ...shared }]);
+    }
     setFlow(null);
   };
+  const lockedReason = (e) =>
+    e?.shared && (e.shared.by === 'them' || e.shared.status === 'confirmed')
+      ? e.shared.by === 'them'
+        ? 'Only the person who added this entry can change it. You can confirm or dispute it.'
+        : 'Confirmed shared entries are locked so both balances stay identical. Add a correcting entry instead.'
+      : null;
   const dropEntries = (pred) =>
     setEntries((es) => {
       for (const e of es) if (pred(e) && e.photo) deleteReceipt(e.photo);
@@ -533,6 +550,95 @@ function Main() {
       return Alert.alert('Set up a screen lock first', 'Add a fingerprint, face unlock or PIN in your phone settings, then turn on app lock.');
     }
     if (await authenticate('Confirm to turn on app lock')) setSettings((s) => ({ ...s, lock: true }));
+  };
+
+  // ── Cloud sync & shared ledgers
+  const setters = useMemo(() => ({ setContacts, setEntries, setInvoices, setSettings }), []);
+  const onIncoming = useCallback((list) => {
+    if (!settingsRef.current.notify) return;
+    for (const x of list.slice(0, 5)) {
+      const first = x.contact.name.split(' ')[0];
+      const amt = moneyOf(x.contact)(x.entry.amount);
+      if (x.statusChange === 'confirmed') notifyNow(`${first} confirmed ${amt}`, x.entry.note || 'Your entry is now part of the balance.');
+      else if (x.statusChange === 'disputed') notifyNow(`${first} disputed ${amt}`, x.entry.note || 'Open Settle to review it.');
+      else notifyNow(`${first} added ${amt}`, `${x.entry.type === 'got' ? 'They gave you' : 'You gave them'} · tap to confirm in Settle`);
+    }
+  }, []);
+  const cloud = useCloud({ loaded, data: { contacts, entries, invoices, settings }, setters, onIncoming });
+  const [authOpen, setAuthOpen] = useState(false);
+  const [joinOpen, setJoinOpen] = useState(false);
+  const needAccount = () => (cloud.session ? true : (setAuthOpen(true), false));
+
+  const shareLedger = async (contact) => {
+    if (!needAccount()) return;
+    try {
+      const info = await cloud.shareContact(contact, settings.name.trim() || cloud.session.user.email.split('@')[0], codeOf(contact));
+      // existing history becomes my entries in the shared ledger, waiting for their confirmation
+      setContacts((cs) => cs.map((c) => (c.id === contact.id ? { ...c, ledger: info } : c)));
+      setEntries((es) => es.map((e) => (e.contactId === contact.id && !e.shared ? { ...e, shared: { ledgerId: info.id, by: 'me', status: 'pending' } } : e)));
+      sendInvite({ ...contact, ledger: info });
+    } catch (e) {
+      Alert.alert('Could not share', String(e?.message || e));
+    }
+  };
+  const sendInvite = (contact) => {
+    const me = settings.name.trim() || 'I';
+    Share.share({
+      message: `${me} shared our balance with you on Settle, so we both see the same numbers.\n\n1. Install Settle and sign in\n2. Tap Contact → "Join a shared ledger"\n3. Enter this code: ${contact.ledger.code}`,
+    }).catch(() => {});
+  };
+  const stopSharing = (contact) =>
+    Alert.alert(
+      contact.ledger.role === 'owner' ? 'Stop sharing?' : 'Leave shared ledger?',
+      'Confirmed history stays on your phone. Unconfirmed entries from the other person are removed.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: contact.ledger.role === 'owner' ? 'Stop sharing' : 'Leave',
+          style: 'destructive',
+          onPress: () => cloud.stopSharing(contact).catch((e) => Alert.alert('Could not stop sharing', String(e?.message || e))),
+        },
+      ]
+    );
+  const reviewEntry = (entry) => {
+    const c = byId[entry.contactId];
+    const first = c?.name.split(' ')[0] || 'They';
+    const setStatus = async (st) => {
+      try {
+        await cloud.setEntryStatus(entry, st);
+        setEntries((es) => es.map((e) => (e.id === entry.id ? { ...e, shared: { ...e.shared, status: st } } : e)));
+      } catch (e) {
+        Alert.alert('Could not update', `${String(e?.message || e)}\n\nCheck your internet connection and try again.`);
+      }
+    };
+    Alert.alert(
+      `${first} added ${moneyOf(c)(entry.amount)}`,
+      `${entry.type === 'got' ? `${first} says they gave you this` : `${first} says you gave them this`}${entry.note ? ` · ${entry.note}` : ''} · ${fmtDay(entry.date)}`,
+      [
+        { text: 'Dispute', style: 'destructive', onPress: () => setStatus('disputed') },
+        { text: 'Confirm', onPress: () => setStatus('confirmed') },
+        { text: 'Later', style: 'cancel' },
+      ]
+    );
+  };
+  const confirmAll = (contact) => {
+    const list = entries.filter((e) => e.contactId === contact.id && e.shared?.by === 'them' && e.shared.status === 'pending');
+    Alert.alert(`Confirm ${list.length} entr${list.length === 1 ? 'y' : 'ies'}?`, 'They will be added to your shared balance.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Confirm all',
+        onPress: async () => {
+          for (const e of list) {
+            try {
+              await cloud.setEntryStatus(e, 'confirmed');
+              setEntries((es) => es.map((x) => (x.id === e.id ? { ...x, shared: { ...x.shared, status: 'confirmed' } } : x)));
+            } catch (err) {
+              return Alert.alert('Stopped', 'Could not reach the server. Try again when you are online.');
+            }
+          }
+        },
+      },
+    ]);
   };
 
   // ── Backup & restore
@@ -577,7 +683,7 @@ function Main() {
   // ── Excel export of everything
   const exportAll = () => {
     const name = (id) => byId[id]?.name || '';
-    const sortedEntries = [...entries].filter((e) => byId[e.contactId]).sort((a, b) => a.date - b.date);
+    const sortedEntries = [...effEntries].filter((e) => byId[e.contactId]).sort((a, b) => a.date - b.date);
     excelExport(
       [
         {
@@ -639,7 +745,9 @@ function Main() {
     else Alert.alert('Notifications are off', 'Allow notifications for Settle in your phone settings to get reminders.');
   };
   const deleteEntry = (id) =>
-    Alert.alert('Delete transaction?', 'This cannot be undone.', [
+    lockedReason(entries.find((e) => e.id === id))
+      ? Alert.alert("Can't delete", lockedReason(entries.find((e) => e.id === id)))
+      : Alert.alert(entries.find((e) => e.id === id)?.shared ? 'Withdraw this entry?' : 'Delete transaction?', 'This cannot be undone.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: () => dropEntries((e) => e.id === id) },
     ]);
@@ -784,8 +892,19 @@ function Main() {
           onEdit={() => setContactForm({ mode: 'edit', id: open.id })}
           onDelete={() => deleteContact(open.id)}
           onDeleteEntry={deleteEntry}
-          onEditEntry={(e) => setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })}
+          onEditEntry={(e) =>
+            e.shared?.by === 'them' && e.shared.status !== 'confirmed'
+              ? reviewEntry(e)
+              : lockedReason(e)
+              ? Alert.alert('Locked', lockedReason(e))
+              : setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })
+          }
           onFlow={(type) => setFlow({ type, contactId: open.id, fixed: true })}
+          signedIn={!!cloud.session}
+          onShare={() => shareLedger(open)}
+          onInvite={() => sendInvite(open)}
+          onStopSharing={() => stopSharing(open)}
+          onConfirmAll={() => confirmAll(open)}
           onRemind={() => setRemind({ contactId: open.id })}
           onStatement={() => setStatement({ contactId: open.id })}
           onInvoice={() => setInvoiceForm({ contactId: open.id })}
@@ -816,7 +935,13 @@ function Main() {
                 entries={entries}
                 byId={byId}
                 onOpen={setOpenId}
-                onEditEntry={(e) => setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })}
+                onEditEntry={(e) =>
+                  e.shared?.by === 'them' && e.shared.status !== 'confirmed'
+                    ? reviewEntry(e)
+                    : lockedReason(e)
+                    ? Alert.alert('Locked', lockedReason(e))
+                    : setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })
+                }
                 onDeleteEntry={deleteEntry}
                 onStatement={() => setStatement({ contactId: null })}
               />
@@ -840,6 +965,9 @@ function Main() {
                 onErase={eraseAll}
                 onBackup={backup}
                 onExportExcel={exportAll}
+                cloud={cloud}
+                onSignIn={() => setAuthOpen(true)}
+                onJoin={() => (needAccount() ? setJoinOpen(true) : null)}
                 onRestore={restore}
                 onToggleLock={toggleLock}
                 onToggleNotify={toggleNotify}
@@ -878,7 +1006,7 @@ function Main() {
         insets={insets}
         money={money}
         interest={stats.interest}
-        entries={entries}
+        entries={effEntries}
         byId={byId}
         business={business}
         onClose={() => setStatement(null)}
@@ -914,6 +1042,7 @@ function Main() {
         initial={contactForm?.mode === 'edit' ? byId[contactForm.id] : null}
         onCancel={() => setContactForm(null)}
         onSave={saveContact}
+        onJoin={() => (setContactForm(null), needAccount() && setJoinOpen(true))}
       />
       <RemindSheet
         state={remind}
@@ -925,6 +1054,18 @@ function Main() {
         byId={byId}
         onPick={(contactId) => setRemind({ contactId })}
         onClose={() => setRemind(null)}
+      />
+      <AuthSheet visible={authOpen} cloud={cloud} onClose={() => setAuthOpen(false)} />
+      <JoinSheet
+        visible={joinOpen}
+        defaultName={settings.name}
+        onClose={() => setJoinOpen(false)}
+        onJoin={async (code, name) => {
+          const L = await cloud.join(code, name);
+          setJoinOpen(false);
+          setTab('home');
+          Alert.alert('Joined', `You're now sharing a ledger with ${L.owner_name}. New entries from either of you need the other's confirmation.`);
+        }}
       />
       {locked && settings.lock && <LockScreen insets={insets} onUnlock={() => setLocked(false)} />}
     </View>
@@ -1208,6 +1349,13 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDele
   );
 }
 
+const SHARED_UI = (e) =>
+  e.shared.status === 'disputed'
+    ? { label: 'Disputed', color: C.neg }
+    : e.shared.by === 'them'
+    ? { label: 'Tap to confirm', color: '#FFB86B' }
+    : { label: 'Awaiting OK', color: C.accent };
+
 function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
   const gave = item.type === 'gave';
   return (
@@ -1227,23 +1375,83 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
         </Text>
       </View>
       <View style={{ alignItems: 'flex-end', marginLeft: 10 }}>
-        <Text style={[s.txAmt, NUM, { color: gave ? C.neg : C.pos }]}>
+        <Text style={[s.txAmt, NUM, { color: gave ? C.neg : C.pos }, item.shared && !countsTowardBalance(item) && { opacity: 0.5 }]}>
           {gave ? '−' : '+'}
           {money(item.amount)}
         </Text>
-        {!!extra && <Text style={[s.rowSub, NUM]}>{extra}</Text>}
+        {item.shared && item.shared.status !== 'confirmed' ? (
+          <Text style={[s.rowSub, { color: SHARED_UI(item).color }]}>{SHARED_UI(item).label}</Text>
+        ) : (
+          !!extra && <Text style={[s.rowSub, NUM]}>{extra}</Text>
+        )}
       </View>
     </Pressable>
   );
 }
 
 // ───────────────────────── Settings ─────────────────────────
-function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify }) {
+function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin }) {
   const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
   const [curOpen, setCurOpen] = useState(false);
   return (
     <ScrollView contentContainerStyle={{ paddingBottom: 30 }} keyboardShouldPersistTaps="handled">
       <Text style={[s.pageTitle, { paddingTop: insets.top + 14 }]}>Settings</Text>
+
+      <Text style={s.groupLabel}>ACCOUNT & SYNC</Text>
+      <View style={s.group}>
+        {cloud.session ? (
+          <>
+            <View style={s.groupRow}>
+              <View style={[s.profileDot, { width: 30, height: 30 }]}>
+                <Text style={[s.profileDotTxt, { fontSize: 13 }]}>{cloud.session.user.email[0].toUpperCase()}</Text>
+              </View>
+              <View style={{ flex: 1, paddingVertical: 10 }}>
+                <Text style={s.groupText} numberOfLines={1}>
+                  {cloud.session.user.email}
+                </Text>
+                <Text style={[s.groupSub, cloud.status.state === 'error' && { color: C.neg }]} numberOfLines={2}>
+                  {cloud.status.state === 'syncing'
+                    ? 'Syncing…'
+                    : cloud.status.state === 'error'
+                    ? `Sync paused: ${cloud.status.error}`
+                    : cloud.status.last
+                    ? `Synced ${fmtShort(cloud.status.last)}`
+                    : 'Signed in'}
+                </Text>
+              </View>
+              <Pressable onPress={cloud.syncNow} hitSlop={8} style={s.iconBtn}>
+                <Feather name="refresh-cw" size={17} color={C.accent} />
+              </Pressable>
+            </View>
+            <Pressable onPress={onJoin} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+              <Feather name="user-check" size={18} color={C.sub} />
+              <Text style={s.groupText}>Join a shared ledger</Text>
+              <Feather name="chevron-right" size={18} color={C.faint} />
+            </Pressable>
+            <Pressable
+              onPress={() =>
+                Alert.alert('Sign out?', 'Your data stays on this phone. Sync stops until you sign in again.', [
+                  { text: 'Cancel', style: 'cancel' },
+                  { text: 'Sign out', style: 'destructive', onPress: cloud.signOut },
+                ])
+              }
+              style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
+            >
+              <Feather name="log-out" size={18} color={C.neg} />
+              <Text style={[s.groupText, { color: C.neg }]}>Sign out</Text>
+            </Pressable>
+          </>
+        ) : (
+          <Pressable onPress={onSignIn} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+            <Feather name="cloud" size={18} color={C.accent} />
+            <View style={{ flex: 1, paddingVertical: 10 }}>
+              <Text style={s.groupText}>Sign in to sync & share</Text>
+              <Text style={s.groupSub}>Use Settle on all your devices and share ledgers</Text>
+            </View>
+            <Feather name="chevron-right" size={18} color={C.faint} />
+          </Pressable>
+        )}
+      </View>
 
       <Text style={s.groupLabel}>PROFILE</Text>
       <View style={s.group}>
@@ -1414,16 +1622,18 @@ function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, on
 }
 
 // ───────────────────────── Contact ─────────────────────────
-function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onEditEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest }) {
+function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onEditEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest, signedIn, onShare, onInvite, onStopSharing, onConfirmAll }) {
+  const first = contact.name.split(' ')[0];
   const rows = useMemo(() => {
     let run = 0;
     return [...entries]
       .sort((a, b) => a.date - b.date)
-      .map((e) => ((run += e.type === 'gave' ? e.amount : -e.amount), { ...e, run }))
+      .map((e) => (countsTowardBalance(e) && (run += e.type === 'gave' ? e.amount : -e.amount), { ...e, run }))
       .reverse();
   }, [entries]);
+  const lg = contact.ledger;
+  const waitingMine = entries.filter((e) => e.shared?.by === 'them' && e.shared.status === 'pending');
   const phone = digits(contact.phone);
-  const first = contact.name.split(' ')[0];
 
   const more = () =>
     Alert.alert(contact.name, undefined, [
@@ -1476,6 +1686,54 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
 
       {!!interest && <InterestCard cfg={contact.interest} r={interest} money={money} onPress={onInterest} />}
 
+      {!lg ? (
+        <Pressable onPress={onShare} style={({ pressed }) => [s.shareCard, pressed && { backgroundColor: C.surface2 }]}>
+          <View style={[s.txIcon, { width: 36, height: 36, backgroundColor: 'rgba(171,159,242,0.15)' }]}>
+            <Feather name="users" size={17} color={C.accent} />
+          </View>
+          <View style={{ flex: 1, marginLeft: 12 }}>
+            <Text style={[s.rowTitle, { fontSize: 15 }]}>Share this ledger with {first}</Text>
+            <Text style={[s.rowSub, { marginTop: 2 }]}>{signedIn ? 'You both see one balance. Each entry needs the other’s OK.' : 'Sign in to share a live balance with them.'}</Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
+      ) : !lg.joined ? (
+        <View style={s.shareCard}>
+          <View style={{ flex: 1 }}>
+            <Text style={[s.rowTitle, { fontSize: 15 }]}>Waiting for {first} to join</Text>
+            <Text style={[s.rowSub, { marginTop: 2 }]}>
+              Invite code <Text style={{ color: C.accent, fontFamily: F.b, letterSpacing: 1 }}>{lg.code}</Text>
+            </Text>
+          </View>
+          <Pressable onPress={onInvite} style={[s.chipBtn, { marginRight: 8 }]}>
+            <Feather name="send" size={14} color={C.onAccent} />
+            <Text style={s.chipBtnTxt}>Invite</Text>
+          </Pressable>
+          <Pressable onPress={onStopSharing} hitSlop={8}>
+            <Feather name="x" size={18} color={C.faint} />
+          </Pressable>
+        </View>
+      ) : (
+        <View style={s.shareCard}>
+          <Feather name="link-2" size={17} color={C.pos} />
+          <Text style={[s.groupText, { marginLeft: 10 }]} numberOfLines={1}>
+            Shared live with {lg.otherName || first}
+          </Text>
+          <Pressable onPress={onStopSharing} hitSlop={8}>
+            <Text style={[s.linkTxt, { color: C.sub, fontSize: 13 }]}>{lg.role === 'owner' ? 'Stop' : 'Leave'}</Text>
+          </Pressable>
+        </View>
+      )}
+      {waitingMine.length > 0 && (
+        <Pressable onPress={onConfirmAll} style={({ pressed }) => [s.pendingBanner, pressed && { opacity: 0.85 }]}>
+          <Feather name="inbox" size={17} color="#FFB86B" />
+          <Text style={s.pendingTxt}>
+            {waitingMine.length} entr{waitingMine.length === 1 ? 'y needs' : 'ies need'} your confirmation
+          </Text>
+          <Text style={[s.linkTxt, { color: '#FFB86B' }]}>Confirm all</Text>
+        </Pressable>
+      )}
+
       <Text style={s.sectionHead}>Activity</Text>
     </View>
   );
@@ -1494,7 +1752,7 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
           money={money}
           title={item.note || (item.type === 'gave' ? 'Gave' : 'Received')}
           sub={fmtShort(item.date)}
-          extra={`Bal. ${money(item.run, item.run < 0)}`}
+          extra={item.shared && item.shared.status !== 'confirmed' ? null : `Bal. ${money(item.run, item.run < 0)}`}
           onPress={() => onEditEntry(item)}
           onLongPress={() => onDeleteEntry(item.id)}
         />
@@ -1772,6 +2030,125 @@ function ReceiptViewer({ uri, onClose }) {
         <Text style={[s.footHint, { marginTop: 16 }]}>Tap anywhere to close</Text>
       </Pressable>
     </Modal>
+  );
+}
+
+// ───────────────────────── Account ─────────────────────────
+function AuthSheet({ visible, cloud, onClose }) {
+  const [step, setStep] = useState('email');
+  const [email, setEmail] = useState('');
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    if (visible) setStep('email'), setCode(''), setErr('');
+  }, [visible]);
+  const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const run = async (fn) => {
+    setBusy(true);
+    setErr('');
+    try {
+      await fn();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Sheet visible={visible} onClose={onClose}>
+      {step === 'email' ? (
+        <>
+          <Text style={s.sheetTitle}>Sign in to Settle</Text>
+          <Text style={[s.emptyHint, { textAlign: 'left', marginTop: -8, marginBottom: 14, paddingHorizontal: 4 }]}>
+            We'll email you a 6-digit code. No password needed. Your data on this phone is kept and synced.
+          </Text>
+          <TextInput value={email} onChangeText={setEmail} placeholder="you@example.com" placeholderTextColor={C.faint} keyboardType="email-address" autoCapitalize="none" autoComplete="email" style={s.input} autoFocus />
+          {!!err && <Text style={[s.fieldNote, { color: C.neg, marginTop: -4, marginBottom: 8 }]}>{err}</Text>}
+          <Pressable
+            disabled={!validEmail || busy}
+            onPress={() => run(async () => (await cloud.sendCode(email), setStep('code')))}
+            style={({ pressed }) => [s.primary, (!validEmail || busy) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+          >
+            <Text style={s.primaryTxt}>{busy ? 'Sending…' : 'Send code'}</Text>
+          </Pressable>
+        </>
+      ) : (
+        <>
+          <Text style={s.sheetTitle}>Enter your code</Text>
+          <Text style={[s.emptyHint, { textAlign: 'left', marginTop: -8, marginBottom: 14, paddingHorizontal: 4 }]}>Sent to {email.trim()}. Check spam if you don't see it.</Text>
+          <TextInput
+            value={code}
+            onChangeText={(v) => setCode(v.replace(/\D/g, '').slice(0, 6))}
+            placeholder="000000"
+            placeholderTextColor={C.faint}
+            keyboardType="number-pad"
+            style={[s.input, s.codeInput]}
+            autoFocus
+            textAlign="center"
+          />
+          {!!err && <Text style={[s.fieldNote, { color: C.neg, marginTop: -4, marginBottom: 8 }]}>{err}</Text>}
+          <Pressable
+            disabled={code.length !== 6 || busy}
+            onPress={() => run(async () => (await cloud.verifyCode(email, code), onClose()))}
+            style={({ pressed }) => [s.primary, (code.length !== 6 || busy) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+          >
+            <Text style={s.primaryTxt}>{busy ? 'Checking…' : 'Sign in'}</Text>
+          </Pressable>
+          <Pressable onPress={() => setStep('email')} style={{ alignItems: 'center', paddingVertical: 12 }}>
+            <Text style={[s.linkTxt, { fontSize: 13 }]}>Use a different email</Text>
+          </Pressable>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function JoinSheet({ visible, defaultName, onClose, onJoin }) {
+  const [code, setCode] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    if (visible) setCode(''), setName(defaultName || ''), setErr('');
+  }, [visible]);
+  const ok = code.length === 8 && name.trim().length > 0;
+  return (
+    <Sheet visible={visible} onClose={onClose}>
+      <Text style={s.sheetTitle}>Join a shared ledger</Text>
+      <Text style={[s.emptyHint, { textAlign: 'left', marginTop: -8, marginBottom: 14, paddingHorizontal: 4 }]}>
+        Enter the 8-character code you were sent. You'll both see the same balance.
+      </Text>
+      <TextInput
+        value={code}
+        onChangeText={(v) => setCode(v.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 8))}
+        placeholder="ABCD1234"
+        placeholderTextColor={C.faint}
+        autoCapitalize="characters"
+        style={[s.input, s.codeInput]}
+        autoFocus
+        textAlign="center"
+      />
+      <TextInput value={name} onChangeText={setName} placeholder="Your name (they'll see this)" placeholderTextColor={C.faint} style={s.input} />
+      {!!err && <Text style={[s.fieldNote, { color: C.neg, marginTop: -4, marginBottom: 8 }]}>{err}</Text>}
+      <Pressable
+        disabled={!ok || busy}
+        onPress={async () => {
+          setBusy(true);
+          setErr('');
+          try {
+            await onJoin(code, name.trim());
+          } catch (e) {
+            setErr(String(e?.message || e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+        style={({ pressed }) => [s.primary, (!ok || busy) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+      >
+        <Text style={s.primaryTxt}>{busy ? 'Joining…' : 'Join'}</Text>
+      </Pressable>
+    </Sheet>
   );
 }
 
@@ -2743,7 +3120,7 @@ function Sheet({ visible, onClose, children }) {
   );
 }
 
-function ContactForm({ visible, initial, onCancel, onSave }) {
+function ContactForm({ visible, initial, onCancel, onSave, onJoin }) {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [currency, setCurrency] = useState(null); // null = app default
@@ -2792,6 +3169,11 @@ function ContactForm({ visible, initial, onCancel, onSave }) {
       </ScrollView>
       {initial && (initial.currency || null) !== (currency || null) && (
         <Text style={[s.fieldNote, { marginTop: 0, marginBottom: 8 }]}>Existing amounts keep their numbers; only the currency label changes.</Text>
+      )}
+      {!initial && (
+        <Pressable onPress={onJoin} style={{ alignItems: 'center', paddingVertical: 10, marginTop: -4 }}>
+          <Text style={[s.linkTxt, { fontSize: 13 }]}>Have an invite code? Join a shared ledger</Text>
+        </Pressable>
       )}
       <Pressable
         disabled={!ok}
@@ -3021,6 +3403,10 @@ const s = StyleSheet.create({
   importBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 13, borderRadius: 14, backgroundColor: 'rgba(171,159,242,0.12)', marginBottom: 12 },
   lock: { flex: 1, backgroundColor: C.bg },
   logoThumb: { width: 22, height: 22, borderRadius: 6 },
+  shareCard: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface, borderRadius: 18, marginHorizontal: 16, marginTop: 10, padding: 14 },
+  pendingBanner: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: 'rgba(255,184,107,0.12)', borderRadius: 14, marginHorizontal: 16, marginTop: 10, paddingHorizontal: 14, paddingVertical: 12 },
+  pendingTxt: { flex: 1, fontFamily: F.s, color: '#FFB86B', fontSize: 13.5 },
+  codeInput: { fontFamily: F.x, fontSize: 26, letterSpacing: 6 },
   receiptChip: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 4, paddingRight: 10, paddingVertical: 4, borderRadius: 16, backgroundColor: C.surface },
   receiptThumb: { width: 28, height: 28, borderRadius: 8 },
   viewer: { flex: 1, backgroundColor: 'rgba(0,0,0,0.94)', alignItems: 'center', justifyContent: 'center', padding: 16 },

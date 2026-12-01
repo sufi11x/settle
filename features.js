@@ -188,3 +188,11 @@ export async function shareWorkbook(sheets, filename) {
     dialogTitle: filename,
   });
 }
+
+// Show a notification right away (e.g. someone added an entry to a shared ledger)
+export async function notifyNow(title, body) {
+  if (!isNative) return;
+  try {
+    await Notifications.scheduleNotificationAsync({ content: { title, body }, trigger: null });
+  } catch (e) {}
+}
