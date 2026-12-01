@@ -484,11 +484,11 @@ function CustomerScreen({ t, rtl, insets, customer, balance, entries, onBack, on
           </Text>
           {balance > 0 &&
             (hasPhone ? (
-              <View style={{ flexDirection: row, marginTop: 12, gap: 10 }}>
+              <View style={{ flexDirection: row, marginTop: 12, gap: 10, alignSelf: 'stretch' }}>
                 <Pressable style={[s.remBtn, { backgroundColor: '#25D366' }]} onPress={() => openUrl(`https://wa.me/${waNumber(customer.phone)}?text=${msg}`)}>
                   <Text style={s.remTxt}>{t.whatsapp}</Text>
                 </Pressable>
-                <Pressable style={[s.remBtn, { backgroundColor: C.ink2 }]} onPress={() => openUrl(`sms:${customer.phone}?body=${msg}`)}>
+                <Pressable style={[s.remBtn, { backgroundColor: '#33415C' }]} onPress={() => openUrl(`sms:${customer.phone}?body=${msg}`)}>
                   <Text style={s.remTxt}>{t.sms}</Text>
                 </Pressable>
               </View>
