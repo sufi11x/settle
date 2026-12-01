@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
+  Image,
   BackHandler,
   FlatList,
   KeyboardAvoidingView,
@@ -34,6 +35,10 @@ import {
   enableNotifications,
   rescheduleNotifications,
   disableNotifications,
+  pickReceipt,
+  deleteReceipt,
+  pickLogo,
+  shareWorkbook,
 } from './features';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
@@ -104,6 +109,15 @@ function makeMoney(cur) {
     return `${pre}${cur.symbol}${body}`;
   };
 }
+
+// Per-contact currency: a contact may override the app's default currency.
+const APP = { currency: 'USD' };
+const MONEY_CACHE = {};
+const curByCode = (code) => CURRENCIES.find((c) => c.code === code) || CURRENCIES[0];
+const codeOf = (contact) => contact?.currency || APP.currency;
+const curOf = (contact) => curByCode(codeOf(contact));
+const moneyByCode = (code) => MONEY_CACHE[code] || (MONEY_CACHE[code] = makeMoney(curByCode(code)));
+const moneyOf = (contact) => moneyByCode(codeOf(contact));
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const fmtTime = (ts) => {
@@ -226,13 +240,37 @@ function invoiceTotals(inv) {
   return { subtotal, tax, total: Math.round((subtotal + tax) * 100) / 100 };
 }
 const dueDate = (inv) => inv.issueDate + inv.dueDays * DAY;
+const invoicePaid = (inv) => Math.round((inv.payments || []).reduce((a, p) => a + p.amount, 0) * 100) / 100;
+const invoiceDue = (inv) => Math.max(0, Math.round((invoiceTotals(inv).total - invoicePaid(inv)) * 100) / 100);
 function invoiceStatus(inv) {
-  if (inv.status === 'paid') return 'paid';
+  if (invoiceDue(inv) <= 0) return 'paid';
   const endOfDue = new Date(dueDate(inv));
   endOfDue.setHours(23, 59, 59, 999);
-  return Date.now() > endOfDue.getTime() ? 'overdue' : 'unpaid';
+  if (Date.now() > endOfDue.getTime()) return 'overdue';
+  return invoicePaid(inv) > 0 ? 'partial' : 'unpaid';
+}
+const REPEAT_OPTIONS = [
+  { key: 'none', label: 'Never' },
+  { key: 'weekly', label: 'Weekly' },
+  { key: 'monthly', label: 'Monthly' },
+  { key: 'quarterly', label: 'Every 3 months' },
+];
+function nextIssue(ts, repeat) {
+  const d = new Date(ts);
+  if (repeat === 'weekly') return ts + 7 * DAY;
+  if (repeat === 'monthly') d.setMonth(d.getMonth() + 1);
+  else if (repeat === 'quarterly') d.setMonth(d.getMonth() + 3);
+  else return Infinity;
+  return d.getTime();
+}
+// older invoices stored a single paid flag; convert to the payments list
+function migrateInvoice(inv) {
+  if (inv.payments) return inv;
+  const payments = inv.status === 'paid' ? [{ id: uid(), amount: invoiceTotals(inv).total, date: inv.paidDate || inv.issueDate, entryId: inv.paidEntryId || null }] : [];
+  return { ...inv, payments };
 }
 const STATUS_UI = {
+  partial: { label: 'Partly paid', color: '#FFB86B', bg: 'rgba(255,184,107,0.14)' },
   paid: { label: 'Paid', color: '#1FE08C', bg: 'rgba(31,224,140,0.13)' },
   unpaid: { label: 'Unpaid', color: '#AB9FF2', bg: 'rgba(171,159,242,0.15)' },
   overdue: { label: 'Overdue', color: '#FF4D5E', bg: 'rgba(255,77,94,0.13)' },
@@ -247,7 +285,7 @@ async function sharePdf(html, filename) {
     const src = new File(uri);
     const dest = new File(Paths.cache, filename);
     if (dest.exists) dest.delete();
-    src.move(dest);
+    await src.move(dest);
     out = dest.uri;
   } catch (e) {}
   if (await Sharing.isAvailableAsync()) {
@@ -256,6 +294,23 @@ async function sharePdf(html, filename) {
     Alert.alert('PDF ready', 'Sharing is not available on this device.');
   }
 }
+const isoDay = (ts) => {
+  const d = new Date(ts);
+  const p2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+};
+const r2 = (n) => Math.round(n * 100) / 100;
+async function excelExport(sheets, filename, setBusy) {
+  try {
+    setBusy && setBusy(true);
+    await shareWorkbook(sheets, filename);
+  } catch (e) {
+    Alert.alert('Could not create Excel file', String(e?.message || e));
+  } finally {
+    setBusy && setBusy(false);
+  }
+}
+
 function pdfActions(html, filename, setBusy) {
   const run = async (fn) => {
     try {
@@ -312,8 +367,9 @@ function Main() {
   const [invoiceView, setInvoiceView] = useState(null); // invoice id
   const [interestFor, setInterestFor] = useState(null); // contact id
 
-  const cur = CURRENCIES.find((c) => c.code === settings.currency) || CURRENCIES[0];
-  const money = useMemo(() => makeMoney(cur), [cur]);
+  APP.currency = settings.currency;
+  const cur = curByCode(settings.currency);
+  const money = moneyByCode(settings.currency);
 
   useEffect(() => {
     (async () => {
@@ -323,7 +379,7 @@ function Main() {
           const d = JSON.parse(raw);
           setContacts(d.contacts || []);
           setEntries(d.entries || []);
-          setInvoices(d.invoices || []);
+          setInvoices((d.invoices || []).map(migrateInvoice));
           setSettings((s) => ({ ...s, ...(d.settings || {}) }));
           if (d.settings?.lock) setLocked(true);
         }
@@ -380,11 +436,18 @@ function Main() {
         bal[c.id] = r.total;
       }
     }
-    let receive = 0;
-    let pay = 0;
-    for (const id in bal) bal[id] > 0 ? (receive += bal[id]) : (pay += -bal[id]);
-    return { bal, last, receive, pay, interest };
-  }, [entries, contacts, now]);
+    // totals grouped by currency (contacts can use different currencies)
+    const codeById = Object.fromEntries(contacts.map((c) => [c.id, c.currency || settings.currency]));
+    const byCur = {};
+    for (const id in bal) {
+      const code = codeById[id];
+      if (!code) continue;
+      const t = (byCur[code] = byCur[code] || { receive: 0, pay: 0 });
+      bal[id] > 0 ? (t.receive += bal[id]) : (t.pay += -bal[id]);
+    }
+    const main = byCur[settings.currency] || { receive: 0, pay: 0 };
+    return { bal, last, receive: main.receive, pay: main.pay, byCur, interest };
+  }, [entries, contacts, now, settings.currency]);
 
   const byId = useMemo(() => Object.fromEntries(contacts.map((c) => [c.id, c])), [contacts]);
   const sorted = useMemo(
@@ -404,7 +467,7 @@ function Main() {
       const c = byId[inv.contactId];
       if (!c || inv.status === 'paid') continue;
       const due = dueDate(inv);
-      const body = `${c.name} · ${money(invoiceTotals(inv).total)}`;
+      const body = `${c.name} · ${moneyOf(c)(invoiceTotals(inv).total)}`;
       if (inv.dueDays > 0) items.push({ date: at9(due, -1), title: `${inv.number} is due tomorrow`, body });
       if (inv.dueDays > 0) items.push({ date: at9(due), title: `${inv.number} is due today`, body });
       items.push({ date: at9(due, 1), title: `${inv.number} is overdue`, body: `${body} · Send a reminder?` });
@@ -419,11 +482,11 @@ function Main() {
   }, [loaded, settings.notify, invoices, contacts, byId, money]);
 
   // actions
-  const saveContact = (name, phone) => {
+  const saveContact = (name, phone, currency) => {
     if (contactForm?.mode === 'edit') {
-      setContacts((cs) => cs.map((c) => (c.id === contactForm.id ? { ...c, name, phone } : c)));
+      setContacts((cs) => cs.map((c) => (c.id === contactForm.id ? { ...c, name, phone, currency } : c)));
     } else {
-      const c = { id: uid(), name, phone, createdAt: Date.now() };
+      const c = { id: uid(), name, phone, currency, createdAt: Date.now() };
       setContacts((cs) => [c, ...cs]);
       if (contactForm?.then === 'flow') setFlow((f) => ({ ...f, contactId: c.id }));
       else if (contactForm?.then === 'invoice') setInvoiceForm({ contactId: c.id });
@@ -431,15 +494,23 @@ function Main() {
     }
     setContactForm(null);
   };
-  const saveEntry = (contactId, type, amount, note, date, editId) => {
-    if (editId) setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date } : e)));
-    else setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date }]);
+  const saveEntry = (contactId, type, amount, note, date, editId, photo) => {
+    if (editId) {
+      const old = entries.find((e) => e.id === editId);
+      if (old?.photo && old.photo !== photo) deleteReceipt(old.photo);
+      setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date, photo: photo || null } : e)));
+    } else setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date, photo: photo || null }]);
     setFlow(null);
   };
+  const dropEntries = (pred) =>
+    setEntries((es) => {
+      for (const e of es) if (pred(e) && e.photo) deleteReceipt(e.photo);
+      return es.filter((e) => !pred(e));
+    });
   const deleteEntryFromFlow = (id) =>
     Alert.alert('Delete transaction?', 'This cannot be undone.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => (setEntries((es) => es.filter((e) => e.id !== id)), setFlow(null)) },
+      { text: 'Delete', style: 'destructive', onPress: () => (dropEntries((e) => e.id === id), setFlow(null)) },
     ]);
 
   // ── App lock: on launch and after 60s in the background
@@ -503,6 +574,59 @@ function Main() {
     }
   };
 
+  // ── Excel export of everything
+  const exportAll = () => {
+    const name = (id) => byId[id]?.name || '';
+    const sortedEntries = [...entries].filter((e) => byId[e.contactId]).sort((a, b) => a.date - b.date);
+    excelExport(
+      [
+        {
+          name: 'Transactions',
+          widths: [12, 22, 10, 12, 9, 34, 9],
+          rows: [
+            ['Date', 'Contact', 'Type', 'Amount', 'Currency', 'Note', 'Receipt'],
+            ...sortedEntries.map((e) => [isoDay(e.date), name(e.contactId), e.type === 'gave' ? 'Gave' : 'Received', r2(e.amount), codeOf(byId[e.contactId]), e.note || '', e.photo ? 'Yes' : '']),
+          ],
+        },
+        {
+          name: 'Contacts',
+          widths: [22, 18, 9, 14, 12, 14, 30],
+          rows: [
+            ['Name', 'Phone', 'Currency', 'Balance', 'Status', 'Interest so far', 'Interest terms'],
+            ...contacts.map((c) => {
+              const b = stats.bal[c.id] || 0;
+              const it = stats.interest[c.id];
+              return [c.name, c.phone || '', codeOf(c), r2(b), b > 0 ? 'Owes you' : b < 0 ? 'You owe' : 'Settled', it ? r2(it.interest) : '', c.interest?.enabled ? interestLabel(c.interest) : ''];
+            }),
+          ],
+        },
+        {
+          name: 'Invoices',
+          widths: [11, 22, 12, 12, 9, 12, 12, 12, 12, 10],
+          rows: [
+            ['Number', 'Client', 'Issued', 'Due', 'Currency', 'Total', 'Paid', 'Balance due', 'Status', 'Repeats'],
+            ...invoices
+              .filter((i) => byId[i.contactId])
+              .sort((a, b) => a.issueDate - b.issueDate)
+              .map((i) => [
+                i.number,
+                name(i.contactId),
+                isoDay(i.issueDate),
+                isoDay(dueDate(i)),
+                codeOf(byId[i.contactId]),
+                r2(invoiceTotals(i).total),
+                r2(invoicePaid(i)),
+                r2(invoiceDue(i)),
+                STATUS_UI[invoiceStatus(i)].label,
+                i.repeat && i.repeat !== 'none' ? i.repeat : '',
+              ]),
+          ],
+        },
+      ],
+      `Settle_Export_${isoDay(Date.now())}.xlsx`
+    );
+  };
+
   // ── Notifications
   const toggleNotify = async (on) => {
     if (!on) {
@@ -517,7 +641,7 @@ function Main() {
   const deleteEntry = (id) =>
     Alert.alert('Delete transaction?', 'This cannot be undone.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: () => setEntries((es) => es.filter((e) => e.id !== id)) },
+      { text: 'Delete', style: 'destructive', onPress: () => dropEntries((e) => e.id === id) },
     ]);
   const deleteContact = (id) =>
     Alert.alert('Delete contact?', 'Their full history will be removed.', [
@@ -528,7 +652,7 @@ function Main() {
         onPress: () => {
           setOpenId(null);
           setContacts((cs) => cs.filter((c) => c.id !== id));
-          setEntries((es) => es.filter((e) => e.contactId !== id));
+          dropEntries((e) => e.contactId === id);
           setInvoices((iv) => iv.filter((i) => i.contactId !== id));
         },
       },
@@ -539,7 +663,7 @@ function Main() {
       {
         text: 'Erase',
         style: 'destructive',
-        onPress: () => (setContacts([]), setEntries([]), setInvoices([]), setSettings((s) => ({ ...s, nextInvoice: 1 }))),
+        onPress: () => (setContacts([]), dropEntries(() => true), setInvoices([]), setSettings((s) => ({ ...s, nextInvoice: 1 }))),
       },
     ]);
 
@@ -547,7 +671,7 @@ function Main() {
   const createInvoice = (draft) => {
     const id = uid();
     const number = invNumber(settings.nextInvoice || 1);
-    const inv = { ...draft, id, number, issueDate: Date.now(), status: 'unpaid' };
+    const inv = { ...draft, id, number, issueDate: Date.now(), payments: [], seriesId: draft.repeat && draft.repeat !== 'none' ? id : null };
     const { total } = invoiceTotals(inv);
     if (inv.addToBalance && total > 0) {
       const entryId = uid();
@@ -559,20 +683,29 @@ function Main() {
     setInvoiceForm(null);
     setInvoiceView(id);
   };
-  const toggleInvoicePaid = (inv) => {
-    if (inv.status === 'paid') {
-      if (inv.paidEntryId) setEntries((es) => es.filter((e) => e.id !== inv.paidEntryId));
-      setInvoices((iv) => iv.map((i) => (i.id === inv.id ? { ...i, status: 'unpaid', paidDate: null, paidEntryId: null } : i)));
-    } else {
-      let paidEntryId = null;
-      if (inv.addToBalance) {
-        paidEntryId = uid();
-        const { total } = invoiceTotals(inv);
-        setEntries((es) => [...es, { id: paidEntryId, contactId: inv.contactId, type: 'got', amount: total, note: `Payment · ${inv.number}`, date: Date.now(), invoiceId: inv.id }]);
-      }
-      setInvoices((iv) => iv.map((i) => (i.id === inv.id ? { ...i, status: 'paid', paidDate: Date.now(), paidEntryId } : i)));
+  const recordPayment = (inv, amount, date) => {
+    const payId = uid();
+    let entryId = null;
+    if (inv.addToBalance) {
+      entryId = uid();
+      setEntries((es) => [...es, { id: entryId, contactId: inv.contactId, type: 'got', amount, note: `Payment · ${inv.number}`, date, invoiceId: inv.id }]);
     }
+    setInvoices((iv) => iv.map((i) => (i.id === inv.id ? { ...i, payments: [...(i.payments || []), { id: payId, amount, date, entryId }] } : i)));
   };
+  const removePayment = (inv, pay) =>
+    Alert.alert('Remove this payment?', `${moneyOf(byId[inv.contactId])(pay.amount)} on ${fmtDay(pay.date)}`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Remove',
+        style: 'destructive',
+        onPress: () => {
+          if (pay.entryId) setEntries((es) => es.filter((e) => e.id !== pay.entryId));
+          setInvoices((iv) => iv.map((i) => (i.id === inv.id ? { ...i, payments: i.payments.filter((p) => p.id !== pay.id) } : i)));
+        },
+      },
+    ]);
+  const stopRepeating = (inv) =>
+    setInvoices((iv) => iv.map((i) => (i.seriesId && i.seriesId === inv.seriesId ? { ...i, repeat: 'none' } : i)));
   const deleteInvoice = (inv) =>
     Alert.alert(`Delete ${inv.number}?`, inv.addToBalance ? 'Its transactions will also be removed from the balance.' : 'This cannot be undone.', [
       { text: 'Cancel', style: 'cancel' },
@@ -581,7 +714,8 @@ function Main() {
         style: 'destructive',
         onPress: () => {
           setInvoiceView(null);
-          setEntries((es) => es.filter((e) => e.id !== inv.entryId && e.id !== inv.paidEntryId));
+          const ids = new Set([inv.entryId, ...(inv.payments || []).map((p) => p.entryId)].filter(Boolean));
+          setEntries((es) => es.filter((e) => !ids.has(e.id)));
           setInvoices((iv) => iv.filter((i) => i.id !== inv.id));
         },
       },
@@ -590,7 +724,48 @@ function Main() {
     setContacts((cs) => cs.map((c) => (c.id === id ? { ...c, interest: cfg } : c)));
     setInterestFor(null);
   };
-  const business = { name: settings.name.trim(), email: (settings.email || '').trim(), address: (settings.address || '').trim() };
+  const business = {
+    name: settings.name.trim(),
+    email: (settings.email || '').trim(),
+    address: (settings.address || '').trim(),
+    logo: settings.logo || null,
+  };
+
+  // recurring invoices: issue the next one in each series once its date arrives
+  useEffect(() => {
+    if (!loaded) return;
+    const latest = {};
+    for (const inv of invoices) {
+      if (!inv.seriesId) continue;
+      if (!latest[inv.seriesId] || inv.issueDate > latest[inv.seriesId].issueDate) latest[inv.seriesId] = inv;
+    }
+    const made = [];
+    const madeEntries = [];
+    let n = settings.nextInvoice || 1;
+    for (const last of Object.values(latest)) {
+      if (!last.repeat || last.repeat === 'none' || !byId[last.contactId]) continue;
+      let prev = last;
+      for (let guard = 0; guard < 24; guard++) {
+        const at = nextIssue(prev.issueDate, prev.repeat);
+        if (!(at <= Date.now())) break;
+        const id = uid();
+        const number = invNumber(n++);
+        const inv = { ...prev, id, number, issueDate: at, payments: [], entryId: null };
+        const { total } = invoiceTotals(inv);
+        if (inv.addToBalance && total > 0) {
+          inv.entryId = uid();
+          madeEntries.push({ id: inv.entryId, contactId: inv.contactId, type: 'gave', amount: total, note: `Invoice ${number}`, date: at, invoiceId: id });
+        }
+        made.push(inv);
+        prev = inv;
+      }
+    }
+    if (made.length) {
+      setInvoices((iv) => [...made, ...iv]);
+      if (madeEntries.length) setEntries((es) => [...es, ...madeEntries]);
+      setSettings((st) => ({ ...st, nextInvoice: n }));
+    }
+  }, [loaded, now, invoices.length]);
 
   if (!loaded) return <View style={{ flex: 1, backgroundColor: C.bg }} />;
 
@@ -601,7 +776,7 @@ function Main() {
       {open ? (
         <ContactScreen
           insets={insets}
-          money={money}
+          money={moneyOf(open)}
           contact={open}
           balance={stats.bal[open.id] || 0}
           entries={entries.filter((e) => e.contactId === open.id)}
@@ -664,6 +839,7 @@ function Main() {
                 counts={{ contacts: contacts.length, entries: entries.length, invoices: invoices.length }}
                 onErase={eraseAll}
                 onBackup={backup}
+                onExportExcel={exportAll}
                 onRestore={restore}
                 onToggleLock={toggleLock}
                 onToggleNotify={toggleNotify}
@@ -691,8 +867,8 @@ function Main() {
       />
       <InterestSheet
         contact={byId[interestFor]}
-        cur={cur}
-        money={money}
+        cur={curOf(byId[interestFor])}
+        money={moneyOf(byId[interestFor])}
         principal={interestFor ? entries.filter((e) => e.contactId === interestFor).reduce((a, e) => a + (e.type === 'gave' ? e.amount : -e.amount), 0) : 0}
         onClose={() => setInterestFor(null)}
         onSave={(cfg) => saveInterest(interestFor, cfg)}
@@ -709,6 +885,7 @@ function Main() {
       />
       <InvoiceForm
         state={invoiceForm}
+        defaultPayLink={settings.payLink || ''}
         insets={insets}
         cur={cur}
         money={money}
@@ -727,7 +904,9 @@ function Main() {
         byId={byId}
         business={business}
         onClose={() => setInvoiceView(null)}
-        onTogglePaid={toggleInvoicePaid}
+        onRecordPayment={recordPayment}
+        onRemovePayment={removePayment}
+        onStopRepeating={stopRepeating}
         onDelete={deleteInvoice}
       />
       <ContactForm
@@ -740,6 +919,7 @@ function Main() {
         state={remind}
         money={money}
         profile={settings.name}
+        payLink={settings.payLink || ''}
         debtors={sorted.filter((c) => (stats.bal[c.id] || 0) > 0)}
         stats={stats}
         byId={byId}
@@ -840,6 +1020,7 @@ function TabBar({ insets, tab, setTab }) {
 
 // ───────────────────────── Home ─────────────────────────
 function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAddContact, onRemind, onSettings }) {
+  const others = Object.entries(stats.byCur || {}).filter(([code, t]) => code !== APP.currency && (t.receive || t.pay));
   const [filter, setFilter] = useState('all');
   const [searching, setSearching] = useState(false);
   const [q, setQ] = useState('');
@@ -886,6 +1067,19 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
           <Text style={[s.balanceSub, NUM, { color: stats.pay ? C.neg : C.sub }]}>{money(-stats.pay, true)}</Text>
           <Text style={s.balanceSubMuted}> to pay</Text>
         </View>
+        {others.length > 0 && (
+          <View style={s.otherCurRow}>
+            {others.map(([code, t]) => {
+              const m = moneyByCode(code);
+              const net = t.receive - t.pay;
+              return (
+                <View key={code} style={s.otherCur}>
+                  <Text style={[s.otherCurTxt, NUM, { color: net > 0 ? C.pos : net < 0 ? C.neg : C.sub }]}>{m(net, true)}</Text>
+                </View>
+              );
+            })}
+          </View>
+        )}
       </View>
 
       <View style={s.actionsRow}>
@@ -945,7 +1139,7 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
               <Text style={s.rowSub}>{last ? fmtShort(last) : 'No activity'}</Text>
             </View>
             <View style={{ alignItems: 'flex-end' }}>
-              <Text style={[s.rowAmt, NUM]}>{money(b)}</Text>
+              <Text style={[s.rowAmt, NUM]}>{moneyOf(item)(b)}</Text>
               <Text style={[s.rowDelta, { color: b > 0 ? C.pos : b < 0 ? C.neg : C.faint }]}>
                 {b > 0 ? 'Owes you' : b < 0 ? 'You owe' : 'Settled'}
               </Text>
@@ -1003,7 +1197,7 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDele
         return (
           <TxRow
             item={item}
-            money={money}
+            money={moneyOf(c)}
             title={`${item.type === 'gave' ? 'Gave to' : 'Received from'} ${c.name.split(' ')[0]}`}
             onPress={() => onEditEntry(item)}
             onLongPress={() => onDeleteEntry(item.id)}
@@ -1022,9 +1216,12 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
         <Feather name={gave ? 'arrow-up-right' : 'arrow-down-left'} size={20} color={gave ? C.neg : C.pos} />
       </View>
       <View style={{ flex: 1, marginLeft: 14 }}>
-        <Text style={s.rowTitle} numberOfLines={1}>
-          {title}
-        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+          <Text style={[s.rowTitle, { flexShrink: 1 }]} numberOfLines={1}>
+            {title}
+          </Text>
+          {!!item.photo && <Feather name="paperclip" size={13} color={C.sub} />}
+        </View>
         <Text style={s.rowSub} numberOfLines={1}>
           {sub || item.note || fmtTime(item.date)}
         </Text>
@@ -1041,7 +1238,7 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
 }
 
 // ───────────────────────── Settings ─────────────────────────
-function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, onRestore, onToggleLock, onToggleNotify }) {
+function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify }) {
   const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
   const [curOpen, setCurOpen] = useState(false);
   return (
@@ -1082,6 +1279,38 @@ function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, on
             style={s.groupInput}
           />
         </View>
+        <View style={[s.groupRow, s.groupDivider]}>
+          <Feather name="link" size={18} color={C.sub} />
+          <TextInput
+            value={settings.payLink || ''}
+            onChangeText={(v) => onChange({ payLink: v })}
+            placeholder="Payment link (PayPal, Stripe, Venmo…)"
+            placeholderTextColor={C.faint}
+            autoCapitalize="none"
+            keyboardType="url"
+            style={s.groupInput}
+          />
+        </View>
+        <Pressable
+          onPress={async () => {
+            if (!isNative) return;
+            try {
+              const logo = await pickLogo();
+              if (logo) onChange({ logo });
+            } catch (e) {
+              Alert.alert('Photos unavailable', String(e?.message || e));
+            }
+          }}
+          onLongPress={() => settings.logo && onChange({ logo: null })}
+          style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
+        >
+          {settings.logo ? <Image source={{ uri: settings.logo }} style={s.logoThumb} /> : <Feather name="image" size={18} color={C.sub} />}
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>{settings.logo ? 'Business logo' : 'Add business logo'}</Text>
+            <Text style={s.groupSub}>{settings.logo ? 'Shown on invoices & statements · hold to remove' : 'Shown on invoices and statements'}</Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
       </View>
       <Text style={s.groupHint}>Used in reminders, statements and invoices.</Text>
 
@@ -1155,7 +1384,7 @@ function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, on
           <Feather name="chevron-right" size={18} color={C.faint} />
         </Pressable>
       </View>
-      <Text style={s.groupHint}>Your data lives only on this phone. Back up regularly and keep the file somewhere safe, like Google Drive.</Text>
+      <Text style={s.groupHint}>Your data lives only on this phone. Back up regularly and keep the file somewhere safe, like Google Drive. Receipt photos stay on the phone and aren't included in the backup file.</Text>
 
       <Text style={s.groupLabel}>DATA</Text>
       <View style={s.group}>
@@ -1165,6 +1394,14 @@ function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, on
             {counts.contacts} contacts · {counts.entries} transactions · {counts.invoices} invoices
           </Text>
         </View>
+        <Pressable onPress={onExportExcel} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+          <Feather name="grid" size={18} color={C.pos} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Export to Excel</Text>
+            <Text style={s.groupSub}>Transactions, contacts and invoices in one .xlsx</Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
         <Pressable onPress={onErase} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
           <Feather name="trash-2" size={18} color={C.neg} />
           <Text style={[s.groupText, { color: C.neg }]}>Erase all data</Text>
@@ -1274,6 +1511,8 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
   const [date, setDate] = useState(Date.now());
   const [type, setType] = useState('gave');
   const [iosPicker, setIosPicker] = useState(false);
+  const [photo, setPhoto] = useState(null);
+  const [viewing, setViewing] = useState(false);
   const active = !!flow;
   useEffect(() => {
     if (!active) return;
@@ -1284,7 +1523,9 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
       setNote(editing.note || '');
       setDate(editing.date);
       setType(editing.type);
+      setPhoto(editing.photo || null);
     } else {
+      setPhoto(null);
       setAmount('');
       setNote('');
       setDate(Date.now());
@@ -1293,6 +1534,9 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
   }, [active, flow?.type, flow?.editId]);
 
   if (!flow) return null;
+  const contact = flow.contactId ? byId[flow.contactId] : null;
+  cur = curOf(contact);
+  money = moneyOf(contact);
   const gave = type === 'gave';
   const isToday = new Date(date).toDateString() === new Date().toDateString();
   const isYesterday = new Date(date).toDateString() === new Date(Date.now() - DAY).toDateString();
@@ -1308,7 +1552,29 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
     if (Platform.OS === 'android') openAndroidDatePicker(date, (ts) => setDate(withTime(ts)));
     else if (Platform.OS === 'ios') setIosPicker(true);
   };
-  const contact = flow.contactId ? byId[flow.contactId] : null;
+  const attach = () => {
+    if (!isNative) return;
+    const run = async (src) => {
+      try {
+        const uri = await pickReceipt(src);
+        if (uri) {
+          if (photo && photo !== editing?.photo) deleteReceipt(photo);
+          setPhoto(uri);
+        }
+      } catch (e) {
+        Alert.alert('Could not add photo', String(e?.message || e));
+      }
+    };
+    Alert.alert('Attach receipt', undefined, [
+      { text: 'Take photo', onPress: () => run('camera') },
+      { text: 'Choose from gallery', onPress: () => run('library') },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+  const closeFlow = () => {
+    if (photo && photo !== editing?.photo) deleteReceipt(photo); // discard unsaved photo
+    onClose();
+  };
   const color = gave ? C.neg : C.pos;
 
   const press = (k) => {
@@ -1337,7 +1603,7 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
         <View style={s.topBar}>
           {contact && !flow.fixed ? <IconBtn icon="chevron-left" size={24} onPress={() => onPick(null)} /> : <View style={{ width: 40 }} />}
           <Text style={s.topTitle}>{editing ? 'Edit transaction' : gave ? 'You Gave' : 'You Received'}</Text>
-          <IconBtn icon="x" onPress={onClose} />
+          <IconBtn icon="x" onPress={closeFlow} />
         </View>
 
         {!contact ? (
@@ -1373,7 +1639,7 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
                     <Text style={[s.rowTitle, { flex: 1, marginLeft: 14 }]} numberOfLines={1}>
                       {item.name}
                     </Text>
-                    <Text style={[s.rowSub, NUM, { color: b > 0 ? C.pos : b < 0 ? C.neg : C.faint }]}>{money(b)}</Text>
+                    <Text style={[s.rowSub, NUM, { color: b > 0 ? C.pos : b < 0 ? C.neg : C.faint }]}>{moneyOf(item)(b)}</Text>
                   </Pressable>
                 );
               }}
@@ -1428,6 +1694,24 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
                   </Text>
                 </Pressable>
               </View>
+              <View style={[s.dateRow, { marginTop: 10 }]}>
+                {photo ? (
+                  <View style={s.receiptChip}>
+                    <Pressable onPress={() => setViewing(true)}>
+                      <Image source={{ uri: photo }} style={s.receiptThumb} />
+                    </Pressable>
+                    <Text style={s.dateChipTxt}>Receipt</Text>
+                    <Pressable hitSlop={8} onPress={() => (photo !== editing?.photo && deleteReceipt(photo), setPhoto(null))}>
+                      <Feather name="x" size={15} color={C.sub} />
+                    </Pressable>
+                  </View>
+                ) : (
+                  <Pressable onPress={attach} style={s.dateChip}>
+                    <Feather name="paperclip" size={13} color={C.sub} />
+                    <Text style={s.dateChipTxt}>Attach receipt</Text>
+                  </Pressable>
+                )}
+              </View>
               {iosPicker && (
                 <DateTimePicker
                   value={new Date(date)}
@@ -1465,7 +1749,7 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
               )}
               <Pressable
                 disabled={!(value > 0)}
-                onPress={() => onSave(contact.id, type, Math.round(value * 100) / 100, note.trim(), date, editing?.id)}
+                onPress={() => onSave(contact.id, type, Math.round(value * 100) / 100, note.trim(), date, editing?.id, photo)}
                 style={({ pressed }) => [s.primary, { flex: 1 }, !(value > 0) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
               >
                 <Text style={s.primaryTxt}>{editing ? 'Save changes' : 'Confirm'}</Text>
@@ -1474,6 +1758,19 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
           </KeyboardAvoidingView>
         )}
       </View>
+      <ReceiptViewer uri={viewing ? photo : null} onClose={() => setViewing(false)} />
+    </Modal>
+  );
+}
+
+function ReceiptViewer({ uri, onClose }) {
+  if (!uri) return null;
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <Pressable onPress={onClose} style={s.viewer}>
+        <Image source={{ uri }} style={{ width: '100%', height: '80%' }} resizeMode="contain" />
+        <Text style={[s.footHint, { marginTop: 16 }]}>Tap anywhere to close</Text>
+      </Pressable>
     </Modal>
   );
 }
@@ -1674,16 +1971,24 @@ function InterestSheet({ contact, cur, money, principal, onClose, onSave }) {
 function StatementScreen({ state, insets, money, interest, entries, byId, business, onClose }) {
   const [period, setPeriod] = useState('3M');
   const [busy, setBusy] = useState(false);
+  const [code, setCode] = useState(APP.currency);
   const active = !!state;
   useEffect(() => {
-    if (active) setPeriod('3M');
+    if (active) setPeriod('3M'), setCode(APP.currency);
   }, [active]);
+  // currencies in use (an all-contacts statement covers one currency at a time)
+  const codes = useMemo(() => {
+    const set = new Set([APP.currency]);
+    for (const id in byId) set.add(codeOf(byId[id]));
+    return [...set];
+  }, [byId]);
 
   const data = useMemo(() => {
     if (!state) return null;
     const p = PERIODS.find((x) => x.key === period);
     const start = periodStart(p.months);
-    const scoped = entries.filter((e) => byId[e.contactId] && (!state.contactId || e.contactId === state.contactId));
+    const inScope = (id) => byId[id] && (state.contactId ? id === state.contactId : codeOf(byId[id]) === code);
+    const scoped = entries.filter((e) => inScope(e.contactId));
     const sign = (e) => (e.type === 'gave' ? e.amount : -e.amount);
     const opening = scoped.filter((e) => e.date < start).reduce((a, e) => a + sign(e), 0);
     let run = opening;
@@ -1698,13 +2003,14 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
         return { ...e, run };
       });
     // interest accrued to date (computed, not a ledger entry)
-    const ints = Object.entries(interest || {}).filter(([id]) => !state.contactId || id === state.contactId);
+    const ints = Object.entries(interest || {}).filter(([id]) => inScope(id));
     const accrued = Math.round(ints.reduce((a, [, r]) => a + r.interest, 0) * 100) / 100;
-    return { p, start, opening, closing: run + accrued, ledgerClosing: run, accrued, gave, got, rows };
-  }, [state, period, entries, byId, interest]);
+    return { p, start, opening, closing: run + accrued, ledgerClosing: run, accrued, gave, got, rows, code };
+  }, [state, period, entries, byId, interest, code]);
 
   if (!state || !data) return null;
   const contact = state.contactId ? byId[state.contactId] : null;
+  money = contact ? moneyOf(contact) : moneyByCode(code);
   const scopeName = contact ? contact.name : 'All contacts';
   const rangeLabel = `${fmtDay(data.start)} – ${fmtDay(Date.now())}`;
 
@@ -1728,7 +2034,38 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
       money,
       interestNote: contact?.interest?.enabled ? interestLabel(contact.interest) : contact ? '' : 'Per each contact\'s agreed terms',
     });
-    pdfActions(html, `Settle_Statement_${safeName(scopeName)}_${period}.pdf`, setBusy);
+    pdfActions(html, `Settle_Statement_${safeName(scopeName)}${contact ? '' : '_' + code}_${period}.pdf`, setBusy);
+  };
+
+  const downloadExcel = () => {
+    const code = contact ? codeOf(contact) : data.code;
+    const rows = [
+      ['Statement', scopeName],
+      ['Period', `${data.p.label} (${rangeLabel})`],
+      ['Currency', code],
+      [],
+      ['Opening balance', r2(data.opening)],
+      ['Total given', r2(data.gave)],
+      ['Total received', r2(data.got)],
+      ...(data.accrued ? [['Interest accrued to date', r2(data.accrued)]] : []),
+      ['Closing balance', r2(data.closing)],
+      [],
+      ['Date', ...(contact ? [] : ['Contact']), 'Description', 'Given', 'Received', 'Balance', 'Receipt'],
+      ...data.rows.map((r) => [
+        isoDay(r.date),
+        ...(contact ? [] : [byId[r.contactId]?.name || '']),
+        r.note || (r.type === 'gave' ? 'Amount given' : 'Payment received'),
+        r.type === 'gave' ? r2(r.amount) : '',
+        r.type === 'got' ? r2(r.amount) : '',
+        r2(r.run),
+        r.photo ? 'Yes' : '',
+      ]),
+    ];
+    excelExport(
+      [{ name: 'Statement', rows, widths: contact ? [14, 34, 12, 12, 14, 9] : [14, 22, 34, 12, 12, 14, 9] }],
+      `Settle_Statement_${safeName(scopeName)}${contact ? '' : '_' + code}_${period}.xlsx`,
+      setBusy
+    );
   };
 
   const header = (
@@ -1746,6 +2083,15 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
         </Text>
       </View>
 
+      {!contact && codes.length > 1 && (
+        <View style={[s.filters, { justifyContent: 'center', marginTop: 14, marginBottom: 0 }]}>
+          {codes.map((c) => (
+            <Pressable key={c} onPress={() => setCode(c)} style={[s.filter, code === c && s.filterOn]}>
+              <Text style={[s.filterTxt, code === c && { color: C.onAccent }]}>{c}</Text>
+            </Pressable>
+          ))}
+        </View>
+      )}
       <View style={{ paddingHorizontal: 16, marginTop: 22 }}>
         <Segmented options={PERIODS} value={period} onChange={setPeriod} />
         <Text style={s.rangeTxt}>{rangeLabel}</Text>
@@ -1787,10 +2133,16 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
             return <TxRow item={item} money={money} title={title} sub={contact ? fmtShort(item.date) : item.note || fmtShort(item.date)} extra={`Bal. ${money(item.run, item.run < 0)}`} />;
           }}
         />
-        <Pressable disabled={busy} onPress={download} style={({ pressed }) => [s.primary, s.primaryRow, { marginHorizontal: 20 }, (pressed || busy) && { opacity: 0.8 }]}>
-          <Feather name="download" size={18} color={C.onAccent} />
-          <Text style={s.primaryTxt}>{busy ? 'Preparing PDF…' : 'Download PDF'}</Text>
-        </Pressable>
+        <View style={{ flexDirection: 'row', gap: 10, marginHorizontal: 20 }}>
+          <Pressable disabled={busy} onPress={downloadExcel} style={({ pressed }) => [s.secondary, { flex: 1 }, (pressed || busy) && { opacity: 0.8 }]}>
+            <Feather name="grid" size={17} color={C.pos} />
+            <Text style={[s.secondaryTxt, { color: C.pos }]}>Excel</Text>
+          </Pressable>
+          <Pressable disabled={busy} onPress={download} style={({ pressed }) => [s.primary, s.primaryRow, { flex: 1.4 }, (pressed || busy) && { opacity: 0.8 }]}>
+            <Feather name="download" size={18} color={C.onAccent} />
+            <Text style={s.primaryTxt}>{busy ? 'Preparing…' : 'PDF'}</Text>
+          </Pressable>
+        </View>
       </View>
     </Modal>
   );
@@ -1810,15 +2162,21 @@ function StatCard({ label, value, color, highlight, wide }) {
 // ───────────────────────── Invoices ─────────────────────────
 function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
   const [filter, setFilter] = useState('all');
-  const list = invoices
+  const rows = invoices
     .filter((i) => byId[i.contactId])
-    .map((i) => ({ ...i, st: invoiceStatus(i), t: invoiceTotals(i).total }))
-    .filter((i) => filter === 'all' || (filter === 'paid' ? i.st === 'paid' : i.st !== 'paid'))
-    .sort((a, b) => b.issueDate - a.issueDate);
-  const all = invoices.filter((i) => byId[i.contactId]).map((i) => ({ st: invoiceStatus(i), t: invoiceTotals(i).total }));
-  const outstanding = all.filter((i) => i.st !== 'paid').reduce((a, i) => a + i.t, 0);
-  const paid = all.filter((i) => i.st === 'paid').reduce((a, i) => a + i.t, 0);
-  const overdue = all.filter((i) => i.st === 'overdue').length;
+    .map((i) => ({ ...i, st: invoiceStatus(i), t: invoiceTotals(i).total, due: invoiceDue(i), c: byId[i.contactId] }));
+  const list = rows.filter((i) => filter === 'all' || (filter === 'paid' ? i.st === 'paid' : i.st !== 'paid')).sort((a, b) => b.issueDate - a.issueDate);
+  // headline totals in the main currency; other currencies listed underneath
+  const totals = {};
+  for (const i of rows) {
+    const code = codeOf(i.c);
+    const t = (totals[code] = totals[code] || { out: 0, paid: 0 });
+    t.out += i.due;
+    t.paid += invoicePaid(i);
+  }
+  const main = totals[APP.currency] || { out: 0, paid: 0 };
+  const others = Object.entries(totals).filter(([code, t]) => code !== APP.currency && (t.out || t.paid));
+  const overdue = rows.filter((i) => i.st === 'overdue').length;
 
   return (
     <FlatList
@@ -1835,9 +2193,14 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
             </Pressable>
           </View>
           <View style={s.statGrid}>
-            <StatCard label="Outstanding" value={money(outstanding)} highlight />
-            <StatCard label="Paid" value={money(paid)} color={C.pos} />
+            <StatCard label="Outstanding" value={money(main.out)} highlight />
+            <StatCard label="Collected" value={money(main.paid)} color={C.pos} />
           </View>
+          {others.length > 0 && (
+            <Text style={[s.rangeTxt, { marginTop: 10 }]}>
+              {others.map(([code, t]) => `${moneyByCode(code)(t.out)} outstanding`).join('  ·  ')}
+            </Text>
+          )}
           {overdue > 0 && (
             <View style={s.alertRow}>
               <Feather name="alert-circle" size={16} color={C.neg} />
@@ -1849,7 +2212,7 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
           <View style={s.filters}>
             {[
               ['all', 'All'],
-              ['unpaid', 'Unpaid'],
+              ['unpaid', 'Open'],
               ['paid', 'Paid'],
             ].map(([k, label]) => (
               <Pressable key={k} onPress={() => setFilter(k)} style={[s.filter, filter === k && s.filterOn]}>
@@ -1876,21 +2239,24 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
         )
       }
       renderItem={({ item }) => {
-        const c = byId[item.contactId];
         const u = STATUS_UI[item.st];
+        const m = moneyOf(item.c);
         return (
           <Pressable onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
-            <Avatar name={c.name} />
+            <Avatar name={item.c.name} />
             <View style={{ flex: 1, marginLeft: 14 }}>
               <Text style={s.rowTitle} numberOfLines={1}>
-                {c.name}
+                {item.c.name}
               </Text>
-              <Text style={s.rowSub}>
-                {item.number} · {item.st === 'paid' ? `Paid ${fmtDay(item.paidDate || item.issueDate)}` : `Due ${fmtDay(dueDate(item))}`}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 3 }}>
+                {item.repeat && item.repeat !== 'none' && <Feather name="repeat" size={12} color={C.sub} />}
+                <Text style={[s.rowSub, { marginTop: 0 }]} numberOfLines={1}>
+                  {item.number} · {item.st === 'paid' ? 'Paid in full' : item.st === 'partial' || (item.st === 'overdue' && invoicePaid(item) > 0) ? `${m(item.due)} left` : `Due ${fmtDay(dueDate(item))}`}
+                </Text>
+              </View>
             </View>
             <View style={{ alignItems: 'flex-end' }}>
-              <Text style={[s.rowAmt, NUM]}>{money(item.t)}</Text>
+              <Text style={[s.rowAmt, NUM]}>{m(item.t)}</Text>
               <Text style={[s.rowDelta, { color: u.color }]}>{u.label}</Text>
             </View>
           </Pressable>
@@ -1902,7 +2268,9 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
 
 const blankItem = () => ({ key: uid(), desc: '', qty: '1', price: '' });
 
-function InvoiceForm({ state, insets, cur, money, contacts, byId, nextNumber, onPick, onNewContact, onClose, onCreate }) {
+function InvoiceForm({ state, defaultPayLink, insets, cur, money, contacts, byId, nextNumber, onPick, onNewContact, onClose, onCreate }) {
+  const [repeat, setRepeat] = useState('none');
+  const [payLink, setPayLink] = useState('');
   const [items, setItems] = useState([blankItem()]);
   const [dueDays, setDueDays] = useState(14);
   const [taxRate, setTaxRate] = useState('');
@@ -1918,12 +2286,16 @@ function InvoiceForm({ state, insets, cur, money, contacts, byId, nextNumber, on
       setNotes('');
       setAddToBalance(true);
       setPicking(false);
+      setRepeat('none');
+      setPayLink(defaultPayLink || '');
     }
   }, [active]);
   useEffect(() => setPicking(false), [state?.contactId]);
 
   if (!state) return null;
   const contact = state.contactId ? byId[state.contactId] : null;
+  cur = curOf(contact);
+  money = moneyOf(contact);
   const clean = (v) => v.replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1');
   const parsed = {
     items: items.map((it) => ({ desc: it.desc.trim(), qty: parseFloat(it.qty) || 0, price: parseFloat(it.price) || 0 })),
@@ -1941,6 +2313,8 @@ function InvoiceForm({ state, insets, cur, money, contacts, byId, nextNumber, on
       dueDays,
       notes: notes.trim(),
       addToBalance,
+      repeat,
+      payLink: payLink.trim(),
     });
 
   return (
@@ -2043,9 +2417,33 @@ function InvoiceForm({ state, insets, cur, money, contacts, byId, nextNumber, on
               ))}
             </View>
 
+            <Text style={s.formLabel}>REPEAT</Text>
+            <View style={s.filters2}>
+              {REPEAT_OPTIONS.map((o) => (
+                <Pressable key={o.key} onPress={() => setRepeat(o.key)} style={[s.filter, repeat === o.key && s.filterOn]}>
+                  <Text style={[s.filterTxt, repeat === o.key && { color: C.onAccent }]}>{o.label}</Text>
+                </Pressable>
+              ))}
+            </View>
+            {repeat !== 'none' && (
+              <Text style={s.fieldNote}>A new invoice is created automatically {REPEAT_OPTIONS.find((o) => o.key === repeat).label.toLowerCase()}, starting {fmtDay(nextIssue(Date.now(), repeat))}.</Text>
+            )}
+
             <Text style={s.formLabel}>DETAILS</Text>
             <View style={s.card}>
-              <View style={s.cardRow}>
+              <View style={[s.cardRow, { paddingVertical: 2 }]}>
+                <Feather name="link" size={16} color={C.sub} />
+                <TextInput
+                  value={payLink}
+                  onChangeText={setPayLink}
+                  placeholder="Payment link (PayPal, Stripe, Venmo…)"
+                  placeholderTextColor={C.faint}
+                  autoCapitalize="none"
+                  keyboardType="url"
+                  style={[s.itemInput, { flex: 1, marginLeft: 10 }]}
+                />
+              </View>
+              <View style={[s.cardRow, s.groupDivider]}>
                 <Text style={[s.groupText, { flex: 1 }]}>Tax rate</Text>
                 <TextInput
                   value={taxRate}
@@ -2106,13 +2504,18 @@ function InvoiceForm({ state, insets, cur, money, contacts, byId, nextNumber, on
   );
 }
 
-function InvoiceView({ invoice, insets, money, byId, business, onClose, onTogglePaid, onDelete }) {
+function InvoiceView({ invoice, insets, byId, business, onClose, onRecordPayment, onRemovePayment, onStopRepeating, onDelete }) {
   const [busy, setBusy] = useState(false);
+  const [paying, setPaying] = useState(false);
   if (!invoice) return null;
   const contact = byId[invoice.contactId];
   if (!contact) return null;
+  const money = moneyOf(contact);
   const st = invoiceStatus(invoice);
   const totals = invoiceTotals(invoice);
+  const paid = invoicePaid(invoice);
+  const due = invoiceDue(invoice);
+  const repeating = invoice.repeat && invoice.repeat !== 'none';
 
   const download = () => {
     const html = invoiceHTML({
@@ -2120,9 +2523,12 @@ function InvoiceView({ invoice, insets, money, byId, business, onClose, onToggle
       invoice,
       contact,
       totals,
+      paid,
+      due,
       issueLabel: fmtDay(invoice.issueDate),
       dueLabel: invoice.dueDays === 0 ? 'on receipt' : fmtDay(dueDate(invoice)),
       statusLabel: STATUS_UI[st].label.toUpperCase(),
+      status: st,
       money,
     });
     pdfActions(html, `Invoice_${invoice.number}_${safeName(contact.name)}.pdf`, setBusy);
@@ -2141,18 +2547,33 @@ function InvoiceView({ invoice, insets, money, byId, business, onClose, onToggle
           <View style={[s.balanceWrap, { paddingTop: 22 }]}>
             <StatusPill status={st} />
             <Text style={[s.balance, NUM, { marginTop: 10 }]} numberOfLines={1} adjustsFontSizeToFit>
-              {money(totals.total)}
+              {money(st === 'paid' ? totals.total : due)}
             </Text>
             <Text style={s.balanceSubMuted}>
               {st === 'paid'
-                ? `Paid on ${fmtDay(invoice.paidDate)}`
-                : invoice.dueDays === 0
-                ? 'Due on receipt'
-                : `${st === 'overdue' ? 'Was due' : 'Due'} ${fmtDay(dueDate(invoice))}`}
+                ? 'Paid in full'
+                : `${paid > 0 ? `of ${money(totals.total)} · ` : ''}${invoice.dueDays === 0 ? 'Due on receipt' : `${st === 'overdue' ? 'Was due' : 'Due'} ${fmtDay(dueDate(invoice))}`}`}
             </Text>
+            {paid > 0 && st !== 'paid' && (
+              <View style={s.progress}>
+                <View style={[s.progressFill, { width: `${Math.min(100, (paid / totals.total) * 100)}%` }]} />
+              </View>
+            )}
           </View>
 
-          <View style={[s.card, s.cardRow, { marginTop: 24 }]}>
+          {repeating && (
+            <View style={[s.card, s.cardRow, { marginTop: 22 }]}>
+              <Feather name="repeat" size={17} color={C.accent} />
+              <Text style={[s.groupText, { marginLeft: 10 }]}>
+                Repeats {REPEAT_OPTIONS.find((r) => r.key === invoice.repeat)?.label.toLowerCase()} · next {fmtDay(nextIssue(invoice.issueDate, invoice.repeat))}
+              </Text>
+              <Pressable onPress={() => onStopRepeating(invoice)} hitSlop={8}>
+                <Text style={[s.linkTxt, { color: C.neg }]}>Stop</Text>
+              </Pressable>
+            </View>
+          )}
+
+          <View style={[s.card, s.cardRow, { marginTop: repeating ? 10 : 24 }]}>
             <Avatar name={contact.name} size={38} />
             <View style={{ flex: 1, marginLeft: 12 }}>
               <Text style={s.rowSub}>Billed to</Text>
@@ -2194,6 +2615,35 @@ function InvoiceView({ invoice, insets, money, byId, business, onClose, onToggle
             </View>
           </View>
 
+          <Text style={s.formLabel}>PAYMENTS</Text>
+          <View style={s.card}>
+            {(invoice.payments || []).length === 0 ? (
+              <Text style={[s.rowSub, { paddingVertical: 8 }]}>No payments recorded yet.</Text>
+            ) : (
+              [...invoice.payments]
+                .sort((a, b) => a.date - b.date)
+                .map((p, i) => (
+                  <Pressable key={p.id} onLongPress={() => onRemovePayment(invoice, p)} style={[s.sumRow, i > 0 && s.groupDivider, { paddingVertical: 10 }]}>
+                    <View style={[s.txIcon, { width: 32, height: 32, backgroundColor: C.posBg }]}>
+                      <Feather name="check" size={15} color={C.pos} />
+                    </View>
+                    <Text style={[s.groupText, { marginLeft: 10 }]}>{fmtDay(p.date)}</Text>
+                    <Text style={[s.sumVal, NUM, { color: C.pos }]}>{money(p.amount)}</Text>
+                  </Pressable>
+                ))
+            )}
+            {paid > 0 && <Text style={[s.footHint, { textAlign: 'left', marginTop: 6 }]}>Hold a payment to remove it</Text>}
+          </View>
+
+          {!!invoice.payLink && (
+            <View style={[s.card, s.cardRow, { marginTop: 12 }]}>
+              <Feather name="link" size={16} color={C.accent} />
+              <Text style={[s.rowSub, { flex: 1, marginLeft: 10, marginTop: 0 }]} numberOfLines={1}>
+                {invoice.payLink}
+              </Text>
+            </View>
+          )}
+
           {!!invoice.notes && (
             <View style={[s.card, { marginTop: 12 }]}>
               <Text style={s.rowSub}>Notes</Text>
@@ -2203,17 +2653,77 @@ function InvoiceView({ invoice, insets, money, byId, business, onClose, onToggle
         </ScrollView>
 
         <View style={{ flexDirection: 'row', gap: 10, paddingHorizontal: 20 }}>
-          <Pressable onPress={() => onTogglePaid(invoice)} style={({ pressed }) => [s.secondary, pressed && { opacity: 0.8 }]}>
-            <Feather name={st === 'paid' ? 'rotate-ccw' : 'check-circle'} size={18} color={st === 'paid' ? C.sub : C.pos} />
-            <Text style={[s.secondaryTxt, { color: st === 'paid' ? C.sub : C.pos }]}>{st === 'paid' ? 'Mark unpaid' : 'Mark paid'}</Text>
-          </Pressable>
+          {st !== 'paid' && (
+            <Pressable onPress={() => setPaying(true)} style={({ pressed }) => [s.secondary, { flex: 1 }, pressed && { opacity: 0.8 }]}>
+              <Feather name="plus-circle" size={18} color={C.pos} />
+              <Text style={[s.secondaryTxt, { color: C.pos }]}>Payment</Text>
+            </Pressable>
+          )}
           <Pressable disabled={busy} onPress={download} style={({ pressed }) => [s.primary, s.primaryRow, { flex: 1 }, (pressed || busy) && { opacity: 0.8 }]}>
             <Feather name="download" size={18} color={C.onAccent} />
             <Text style={s.primaryTxt}>{busy ? 'Preparing…' : 'PDF'}</Text>
           </Pressable>
         </View>
       </View>
+      <PaymentSheet
+        visible={paying}
+        cur={curOf(contact)}
+        money={money}
+        due={due}
+        onClose={() => setPaying(false)}
+        onSave={(amount, date) => (onRecordPayment(invoice, amount, date), setPaying(false))}
+      />
     </Modal>
+  );
+}
+
+function PaymentSheet({ visible, cur, money, due, onClose, onSave }) {
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState(Date.now());
+  useEffect(() => {
+    if (visible) setAmount(String(due)), setDate(Date.now());
+  }, [visible]);
+  const v = Math.round((parseFloat(amount) || 0) * 100) / 100;
+  const ok = v > 0 && v <= due + 0.005;
+  const isToday = new Date(date).toDateString() === new Date().toDateString();
+  return (
+    <Sheet visible={visible} onClose={onClose}>
+      <Text style={s.sheetTitle}>Record payment</Text>
+      <View style={[s.card, s.cardRow, { paddingVertical: 2, backgroundColor: C.bg }]}>
+        <Text style={[s.ratePct, { color: C.pos, marginRight: 4 }]}>{cur.symbol.trim()}</Text>
+        <TextInput
+          value={amount}
+          onChangeText={(t) => setAmount(t.replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1'))}
+          keyboardType="decimal-pad"
+          style={[s.rateInput, NUM, { flex: 1, color: C.pos }]}
+          autoFocus
+        />
+      </View>
+      <View style={[s.filters2, { marginTop: 12 }]}>
+        <Pressable onPress={() => setAmount(String(due))} style={s.filter}>
+          <Text style={s.filterTxt}>Full {money(due)}</Text>
+        </Pressable>
+        <Pressable onPress={() => setAmount(String(Math.round(due * 50) / 100))} style={s.filter}>
+          <Text style={s.filterTxt}>Half</Text>
+        </Pressable>
+        <Pressable onPress={() => setDate(isToday ? Date.now() - DAY : Date.now())} style={[s.filter, { flexDirection: 'row', gap: 5, alignItems: 'center' }]}>
+          <Feather name="calendar" size={13} color={C.sub} />
+          <Text style={s.filterTxt}>{isToday ? 'Today' : fmtDay(date)}</Text>
+        </Pressable>
+        {isNative && (
+          <Pressable
+            onPress={() => (Platform.OS === 'android' ? openAndroidDatePicker(date, (ts) => setDate(ts + 12 * 3600000)) : null)}
+            style={s.filter}
+          >
+            <Text style={s.filterTxt}>Pick date</Text>
+          </Pressable>
+        )}
+      </View>
+      {v > due + 0.005 && <Text style={[s.fieldNote, { color: C.neg }]}>That's more than the {money(due)} still due.</Text>}
+      <Pressable disabled={!ok} onPress={() => onSave(v, date)} style={({ pressed }) => [s.primary, { marginTop: 18 }, !ok && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}>
+        <Text style={s.primaryTxt}>{ok && v < due - 0.005 ? `Record ${money(v)} · ${money(due - v)} left` : 'Record payment'}</Text>
+      </Pressable>
+    </Sheet>
   );
 }
 
@@ -2236,8 +2746,9 @@ function Sheet({ visible, onClose, children }) {
 function ContactForm({ visible, initial, onCancel, onSave }) {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
+  const [currency, setCurrency] = useState(null); // null = app default
   useEffect(() => {
-    if (visible) setName(initial?.name || ''), setPhone(initial?.phone || '');
+    if (visible) setName(initial?.name || ''), setPhone(initial?.phone || ''), setCurrency(initial?.currency || null);
   }, [visible]);
   const ok = name.trim().length > 0;
   return (
@@ -2268,9 +2779,23 @@ function ContactForm({ visible, initial, onCancel, onSave }) {
         keyboardType="phone-pad"
         style={s.input}
       />
+      <Text style={[s.fieldLabel2]}>CURRENCY</Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingBottom: 4 }} style={{ marginBottom: 8 }}>
+        {[null, ...CURRENCIES.map((c) => c.code).filter((c) => c !== APP.currency)].map((code) => {
+          const on = currency === code || (code === null && (!currency || currency === APP.currency));
+          return (
+            <Pressable key={code || 'default'} onPress={() => setCurrency(code)} style={[s.filter, on && s.filterOn]}>
+              <Text style={[s.filterTxt, on && { color: C.onAccent }]}>{code ? `${curByCode(code).symbol.trim()} ${code}` : `${APP.currency} · default`}</Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+      {initial && (initial.currency || null) !== (currency || null) && (
+        <Text style={[s.fieldNote, { marginTop: 0, marginBottom: 8 }]}>Existing amounts keep their numbers; only the currency label changes.</Text>
+      )}
       <Pressable
         disabled={!ok}
-        onPress={() => onSave(name.trim(), phone.trim())}
+        onPress={() => onSave(name.trim(), phone.trim(), currency && currency !== APP.currency ? currency : null)}
         style={({ pressed }) => [s.primary, { marginTop: 6 }, !ok && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
       >
         <Text style={s.primaryTxt}>{initial ? 'Save changes' : 'Add contact'}</Text>
@@ -2279,16 +2804,17 @@ function ContactForm({ visible, initial, onCancel, onSave }) {
   );
 }
 
-function RemindSheet({ state, money, profile, debtors, stats, byId, onPick, onClose }) {
+function RemindSheet({ state, money, profile, payLink, debtors, stats, byId, onPick, onClose }) {
   if (!state) return null;
   const c = state.contactId ? byId[state.contactId] : null;
+  if (c) money = moneyOf(c);
   const bal = c ? stats.bal[c.id] || 0 : 0;
   const phone = digits(c?.phone);
   const int = c ? stats.interest[c.id] : null;
   const msg = c
     ? `Hi ${c.name.split(' ')[0]}, a friendly reminder that ${money(bal)} is outstanding${profile.trim() ? ` with ${profile.trim()}` : ''}${
         int && int.interest > 0 ? `, including ${money(int.interest)} interest (${interestLabel(c.interest)})` : ''
-      }. Thank you!`
+      }.${payLink ? ` You can pay here: ${payLink}` : ''} Thank you!`
     : '';
   const go = async (url) => {
     try {
@@ -2315,7 +2841,7 @@ function RemindSheet({ state, money, profile, debtors, stats, byId, onPick, onCl
                   <Text style={[s.rowTitle, { flex: 1, marginLeft: 12 }]} numberOfLines={1}>
                     {d.name}
                   </Text>
-                  <Text style={[s.rowAmt, NUM, { color: C.pos }]}>{money(stats.bal[d.id])}</Text>
+                  <Text style={[s.rowAmt, NUM, { color: C.pos }]}>{moneyOf(d)(stats.bal[d.id])}</Text>
                 </Pressable>
               ))}
             </ScrollView>
@@ -2494,6 +3020,16 @@ const s = StyleSheet.create({
   groupSub: { fontFamily: F.m, color: C.faint, fontSize: 12.5, marginTop: 2 },
   importBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 13, borderRadius: 14, backgroundColor: 'rgba(171,159,242,0.12)', marginBottom: 12 },
   lock: { flex: 1, backgroundColor: C.bg },
+  logoThumb: { width: 22, height: 22, borderRadius: 6 },
+  receiptChip: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingLeft: 4, paddingRight: 10, paddingVertical: 4, borderRadius: 16, backgroundColor: C.surface },
+  receiptThumb: { width: 28, height: 28, borderRadius: 8 },
+  viewer: { flex: 1, backgroundColor: 'rgba(0,0,0,0.94)', alignItems: 'center', justifyContent: 'center', padding: 16 },
+  fieldLabel2: { fontFamily: F.s, color: C.faint, fontSize: 12, letterSpacing: 1, marginBottom: 8, marginTop: 2, paddingHorizontal: 4 },
+  progress: { width: 180, height: 6, borderRadius: 3, backgroundColor: C.surface2, marginTop: 12, overflow: 'hidden' },
+  progressFill: { height: 6, borderRadius: 3, backgroundColor: C.pos },
+  otherCurRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 12 },
+  otherCur: { backgroundColor: C.surface, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 6 },
+  otherCurTxt: { fontFamily: F.b, fontSize: 13 },
   lockLogo: { width: 76, height: 76, borderRadius: 22, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
   lockLogoTxt: { fontFamily: F.x, color: C.onAccent, fontSize: 38 },
   lockTitle: { fontFamily: F.x, color: C.text, fontSize: 22, marginTop: 20 },

@@ -9,7 +9,10 @@ A minimalist, wallet-style ledger for tracking who owes you and who you owe. Bui
 - Statements for 1, 3, 6, 9 or 12 months — opening/closing balance, totals, every transaction — saved or shared as PDF
 - Invoices: line items, tax, due dates, notes, paid/unpaid/overdue tracking, linked to balances, exported as PDF
 - Interest per contact: rate per day/week/month/year, simple or compound, start date if unpaid, optional limit; works both ways and payments settle interest first
-- 13 currencies (USD, GBP, EUR, CAD, AUD and more)
+- 13 currencies, set per contact (USD, GBP, EUR, CAD, AUD and more); totals grouped by currency
+- Receipt photos on transactions (camera or gallery)
+- Excel (.xlsx) export: statements by period, and all data (transactions, contacts, invoices)
+- Invoices: business logo, partial payments with progress, recurring (weekly / monthly / quarterly), payment link
 - Edit any transaction; record past dates (Today / Yesterday / pick a date)
 - Import contacts from the phone's address book
 - App lock with fingerprint, face or phone PIN

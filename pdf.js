@@ -40,7 +40,7 @@ function header(business, title, metaLines) {
   return `
   <div class="top">
     <div class="brand">
-      <div class="logo">${esc(initial)}</div>
+      ${business.logo ? `<img src="${business.logo}" style="width:44px;height:44px;border-radius:10px;object-fit:cover"/>` : `<div class="logo">${esc(initial)}</div>`}
       <div>
         <div class="bname">${esc(business.name || 'Settle')}</div>
         ${bmeta ? `<div class="bmeta">${bmeta}</div>` : ''}
@@ -93,7 +93,14 @@ export function statementHTML({ business, scopeName, rangeLabel, periodLabel, ge
   </body></html>`;
 }
 
-export function invoiceHTML({ business, invoice, contact, totals, issueLabel, dueLabel, statusLabel, money }) {
+export function invoiceHTML({ business, invoice, contact, totals, paid = 0, due, issueLabel, dueLabel, statusLabel, status, money }) {
+  const STAMP = {
+    paid: ['#DDF7EA', '#0EA868'],
+    overdue: ['#FDE3E6', '#E0263A'],
+    partial: ['#FFF0DC', '#B86A00'],
+    unpaid: ['#EEEBFD', '#5B47D6'],
+  }[status || 'unpaid'];
+  const balance = due ?? totals.total - paid;
   const items = invoice.items
     .map(
       (it) => `<tr>
@@ -104,7 +111,7 @@ export function invoiceHTML({ business, invoice, contact, totals, issueLabel, du
     </tr>`
     )
     .join('');
-  const paid = invoice.status === 'paid';
+  const isPaid = status === 'paid';
   return `<!DOCTYPE html><html><head><meta charset="utf-8"/><style>${BASE_CSS}
     .bill { display: flex; justify-content: space-between; margin-bottom: 22px; }
     .totals { margin-left: auto; width: 46%; margin-top: 14px; }
@@ -121,7 +128,7 @@ export function invoiceHTML({ business, invoice, contact, totals, issueLabel, du
     </div>
     <div style="text-align:right">
       <div class="label">Status</div>
-      <div style="margin-top:6px"><span class="stamp" style="background:${paid ? '#DDF7EA' : statusLabel === 'OVERDUE' ? '#FDE3E6' : '#EEEBFD'};color:${paid ? '#0EA868' : statusLabel === 'OVERDUE' ? '#E0263A' : '#5B47D6'}">${esc(statusLabel)}</span></div>
+      <div style="margin-top:6px"><span class="stamp" style="background:${STAMP[0]};color:${STAMP[1]}">${esc(statusLabel)}</span></div>
     </div>
   </div>
   <table>
@@ -131,8 +138,17 @@ export function invoiceHTML({ business, invoice, contact, totals, issueLabel, du
   <div class="totals">
     <div><span class="muted">Subtotal</span><span class="num">${esc(money(totals.subtotal))}</span></div>
     ${invoice.taxRate ? `<div><span class="muted">Tax (${esc(invoice.taxRate)}%)</span><span class="num">${esc(money(totals.tax))}</span></div>` : ''}
-    <div class="grand"><span>${paid ? 'Total paid' : 'Amount due'}</span><span class="num">${esc(money(totals.total))}</span></div>
+    <div><span style="font-weight:700">Total</span><span class="num" style="font-weight:700">${esc(money(totals.total))}</span></div>
+    ${paid > 0 && !isPaid ? `<div><span class="muted">Paid</span><span class="num" style="color:#0EA868">−${esc(money(paid))}</span></div>` : ''}
+    <div class="grand"><span>${isPaid ? 'Paid in full' : 'Balance due'}</span><span class="num">${esc(money(isPaid ? totals.total : balance))}</span></div>
   </div>
+  ${
+    invoice.payLink && !isPaid
+      ? `<div style="margin-top:22px;padding:14px 16px;border-radius:10px;background:#F5F4FA;display:flex;justify-content:space-between;align-items:center">
+          <div><div class="label">Pay online</div><div style="margin-top:4px;word-break:break-all"><a href="${esc(invoice.payLink)}" style="color:#5B47D6;font-weight:700;text-decoration:none">${esc(invoice.payLink)}</a></div></div>
+        </div>`
+      : ''
+  }
   ${invoice.notes ? `<div style="margin-top:26px"><div class="label">Notes</div><div style="margin-top:6px;line-height:1.6;white-space:pre-wrap">${esc(invoice.notes)}</div></div>` : ''}
   <div class="foot">Thank you for your business · Created with Settle</div>
   </body></html>`;

@@ -2,7 +2,9 @@
 import { Platform } from 'react-native';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
-import { File, Paths } from 'expo-file-system';
+import { File, Paths, Directory } from 'expo-file-system';
+import * as ImagePicker from 'expo-image-picker';
+import * as XLSX from 'xlsx';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { Contact, requestPermissionsAsync as requestContactsPermission } from 'expo-contacts';
 import * as Notifications from 'expo-notifications';
@@ -119,4 +121,70 @@ export async function rescheduleNotifications(items) {
 export async function disableNotifications() {
   if (!isNative) return;
   await Notifications.cancelAllScheduledNotificationsAsync();
+}
+
+// ───────── Receipt photos ─────────
+
+function receiptsDir() {
+  const dir = new Directory(Paths.document, 'receipts');
+  if (!dir.exists) dir.create({ intermediates: true });
+  return dir;
+}
+
+// source: 'camera' | 'library'. Returns a permanent file uri inside the app, or null.
+export async function pickReceipt(source) {
+  const perm = source === 'camera' ? await ImagePicker.requestCameraPermissionsAsync() : await ImagePicker.requestMediaLibraryPermissionsAsync();
+  if (!perm.granted) throw new Error(`Allow Settle to use your ${source === 'camera' ? 'camera' : 'photos'} in your phone settings.`);
+  const opts = { mediaTypes: ['images'], quality: 0.6, allowsEditing: false };
+  const res = source === 'camera' ? await ImagePicker.launchCameraAsync(opts) : await ImagePicker.launchImageLibraryAsync(opts);
+  if (res.canceled || !res.assets?.length) return null;
+  const src = new File(res.assets[0].uri);
+  const dest = new File(receiptsDir(), `r_${Date.now().toString(36)}.jpg`);
+  await src.copy(dest);
+  return dest.uri;
+}
+
+export function deleteReceipt(uri) {
+  try {
+    const f = new File(uri);
+    if (f.exists) f.delete();
+  } catch (e) {}
+}
+
+// ───────── Business logo (stored as a data URI so it embeds in PDFs) ─────────
+export async function pickLogo() {
+  const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+  if (!perm.granted) throw new Error('Allow Settle to use your photos in your phone settings.');
+  const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 0.5, base64: true });
+  if (res.canceled || !res.assets?.length || !res.assets[0].base64) return null;
+  const a = res.assets[0];
+  const mime = a.mimeType || 'image/jpeg';
+  return `data:${mime};base64,${a.base64}`;
+}
+
+// ───────── Excel (.xlsx) export ─────────
+
+// sheets: [{ name, rows: [[...header], [...], ...], widths?: [chars...] }]
+export function buildWorkbook(sheets) {
+  const wb = XLSX.utils.book_new();
+  for (const sh of sheets) {
+    const ws = XLSX.utils.aoa_to_sheet(sh.rows);
+    if (sh.widths) ws['!cols'] = sh.widths.map((w) => ({ wch: w }));
+    XLSX.utils.book_append_sheet(wb, ws, sh.name.slice(0, 31));
+  }
+  return wb;
+}
+
+export async function shareWorkbook(sheets, filename) {
+  const wb = buildWorkbook(sheets);
+  const bytes = new Uint8Array(XLSX.write(wb, { type: 'array', bookType: 'xlsx' }));
+  const file = new File(Paths.cache, filename);
+  if (file.exists) file.delete();
+  file.create();
+  await file.write(bytes);
+  await Sharing.shareAsync(file.uri, {
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    UTI: 'org.openxmlformats.spreadsheetml.sheet',
+    dialogTitle: filename,
+  });
 }
