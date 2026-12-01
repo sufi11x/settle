@@ -54,7 +54,7 @@ function header(business, title, metaLines) {
   <div class="rule"></div>`;
 }
 
-export function statementHTML({ business, scopeName, rangeLabel, periodLabel, generatedLabel, summary, rows, isAll, money }) {
+export function statementHTML({ business, scopeName, rangeLabel, periodLabel, generatedLabel, summary, rows, isAll, money, interestNote }) {
   const body = rows.length
     ? rows
         .map(
@@ -77,11 +77,16 @@ export function statementHTML({ business, scopeName, rangeLabel, periodLabel, ge
     <div class="card"><div class="label">Opening balance</div><div class="v num">${esc(money(summary.opening, summary.opening < 0))}</div></div>
     <div class="card"><div class="label">Total given</div><div class="v num neg">${esc(money(summary.gave))}</div></div>
     <div class="card"><div class="label">Total received</div><div class="v num pos">${esc(money(summary.got))}</div></div>
+    ${summary.interest ? `<div class="card"><div class="label">Interest to date</div><div class="v num" style="color:#5B47D6">${esc(money(summary.interest, true))}</div></div>` : ''}
     <div class="card" style="background:#EEEBFD"><div class="label">Closing balance</div><div class="v num">${esc(money(summary.closing, summary.closing < 0))}</div></div>
   </div>
   <table>
     <thead><tr><th style="width:18%">Date</th><th>Description</th><th class="r" style="width:14%">Given</th><th class="r" style="width:14%">Received</th><th class="r" style="width:16%">Balance</th></tr></thead>
-    <tbody>${body}</tbody>
+    <tbody>${body}${
+      summary.interest
+        ? `<tr><td class="num muted">${esc(generatedLabel.split(',').slice(0, 2).join(','))}</td><td><b>Interest accrued to date</b>${interestNote ? `<br/><span class="muted">${esc(interestNote)}</span>` : ''}</td><td></td><td></td><td class="r num"><b>${esc(money(summary.closing, summary.closing < 0))}</b></td></tr>`
+        : ''
+    }</tbody>
   </table>
   <div class="muted" style="margin-top:14px;font-size:10px">Positive balance = owed to ${esc(business.name || 'you')}. Negative balance = owed by ${esc(business.name || 'you')}.</div>
   <div class="foot">Generated ${esc(generatedLabel)} · Settle</div>

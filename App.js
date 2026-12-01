@@ -138,6 +138,66 @@ function periodStart(months) {
   return d.getTime();
 }
 
+// Interest: agreed per contact. Accrues daily on the unpaid balance once the
+// start (due) date passes, in whichever direction the debt runs. Payments
+// settle accrued interest first, then principal. Optional cap on total interest.
+const INTEREST_PERIODS = [
+  { key: 'day', label: 'per day', short: 'Day', days: 1 },
+  { key: 'week', label: 'per week', short: 'Week', days: 7 },
+  { key: 'month', label: 'per month', short: 'Month', days: 365 / 12 },
+  { key: 'year', label: 'per year', short: 'Year', days: 365 },
+];
+const START_OPTIONS = [0, 7, 14, 30, 60, 90];
+function computeInterest(list, cfg, now) {
+  const per = INTEREST_PERIODS.find((p) => p.key === cfg.period) || INTEREST_PERIODS[2];
+  const daily = (Number(cfg.rate) || 0) / 100 / per.days;
+  const cap = cfg.cap > 0 ? cfg.cap : Infinity;
+  let P = 0;
+  let I = 0;
+  let counted = 0;
+  let accrued = 0;
+  const accrueTo = (t) => {
+    const elapsed = Math.max(0, Math.floor((t - cfg.startDate) / DAY));
+    const n = elapsed - counted;
+    if (n <= 0) return;
+    counted = elapsed;
+    if (Math.abs(P) < 0.005 && Math.abs(I) < 0.005) return;
+    const dir = Math.sign(P + I) || Math.sign(P) || 1;
+    let add = cfg.compound ? Math.abs(P + I) * (Math.pow(1 + daily, n) - 1) : Math.abs(P) * daily * n;
+    add = Math.min(add, cap - accrued);
+    if (add <= 0) return;
+    accrued += add;
+    I += dir * add;
+  };
+  for (const e of [...list].sort((a, b) => a.date - b.date)) {
+    accrueTo(e.date);
+    const amt = e.type === 'gave' ? e.amount : -e.amount;
+    if (I !== 0 && Math.sign(amt) !== Math.sign(I)) {
+      const toInterest = Math.min(Math.abs(amt), Math.abs(I));
+      I -= Math.sign(I) * toInterest;
+      P += Math.sign(amt) * (Math.abs(amt) - toInterest);
+    } else P += amt;
+    if (Math.abs(I) < 1e-9) I = 0;
+  }
+  accrueTo(now);
+  const base = cfg.compound ? Math.abs(P + I) : Math.abs(P);
+  const capped = accrued >= cap - 0.005;
+  return {
+    principal: P,
+    interest: Math.round(I * 100) / 100,
+    total: Math.round((P + I) * 100) / 100,
+    accrued,
+    capped,
+    started: now >= cfg.startDate,
+    perDay: capped || now < cfg.startDate ? 0 : base * daily,
+    perDayIfStarted: base * daily,
+  };
+}
+const interestLabel = (cfg) => {
+  const per = INTEREST_PERIODS.find((p) => p.key === cfg.period) || INTEREST_PERIODS[2];
+  return `${Number(cfg.rate)}% ${per.label} · ${cfg.compound ? 'compound' : 'simple'}`;
+};
+
 // Invoices
 const DUE_OPTIONS = [
   { days: 0, label: 'On receipt' },
@@ -235,6 +295,7 @@ function Main() {
   const [statement, setStatement] = useState(null); // {contactId|null}
   const [invoiceForm, setInvoiceForm] = useState(null); // {contactId|null}
   const [invoiceView, setInvoiceView] = useState(null); // invoice id
+  const [interestFor, setInterestFor] = useState(null); // contact id
 
   const cur = CURRENCIES.find((c) => c.code === settings.currency) || CURRENCIES[0];
   const money = useMemo(() => makeMoney(cur), [cur]);
@@ -260,11 +321,12 @@ function Main() {
   }, [contacts, entries, invoices, settings, loaded]);
 
   const ref = useRef({});
-  ref.current = { flow, contactForm, remind, openId, tab, statement, invoiceForm, invoiceView };
+  ref.current = { flow, contactForm, remind, openId, tab, statement, invoiceForm, invoiceView, interestFor };
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const s = ref.current;
       if (s.contactForm) return setContactForm(null), true;
+      if (s.interestFor) return setInterestFor(null), true;
       if (s.invoiceForm) return setInvoiceForm(null), true;
       if (s.invoiceView) return setInvoiceView(null), true;
       if (s.statement) return setStatement(null), true;
@@ -277,18 +339,36 @@ function Main() {
     return () => sub.remove();
   }, []);
 
+  // re-evaluate interest every minute so accruals tick over at midnight
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 60000);
+    return () => clearInterval(t);
+  }, []);
+
   const stats = useMemo(() => {
     const bal = {};
     const last = {};
+    const byContact = {};
     for (const e of entries) {
       bal[e.contactId] = (bal[e.contactId] || 0) + (e.type === 'gave' ? e.amount : -e.amount);
       last[e.contactId] = Math.max(last[e.contactId] || 0, e.date);
+      (byContact[e.contactId] = byContact[e.contactId] || []).push(e);
+    }
+    // balances include accrued interest where an interest agreement is on
+    const interest = {};
+    for (const c of contacts) {
+      if (c.interest?.enabled && Number(c.interest.rate) > 0) {
+        const r = computeInterest(byContact[c.id] || [], c.interest, now);
+        interest[c.id] = r;
+        bal[c.id] = r.total;
+      }
     }
     let receive = 0;
     let pay = 0;
     for (const id in bal) bal[id] > 0 ? (receive += bal[id]) : (pay += -bal[id]);
-    return { bal, last, receive, pay };
-  }, [entries]);
+    return { bal, last, receive, pay, interest };
+  }, [entries, contacts, now]);
 
   const byId = useMemo(() => Object.fromEntries(contacts.map((c) => [c.id, c])), [contacts]);
   const sorted = useMemo(
@@ -385,6 +465,10 @@ function Main() {
         },
       },
     ]);
+  const saveInterest = (id, cfg) => {
+    setContacts((cs) => cs.map((c) => (c.id === id ? { ...c, interest: cfg } : c)));
+    setInterestFor(null);
+  };
   const business = { name: settings.name.trim(), email: (settings.email || '').trim(), address: (settings.address || '').trim() };
 
   if (!loaded) return <View style={{ flex: 1, backgroundColor: C.bg }} />;
@@ -408,6 +492,8 @@ function Main() {
           onRemind={() => setRemind({ contactId: open.id })}
           onStatement={() => setStatement({ contactId: open.id })}
           onInvoice={() => setInvoiceForm({ contactId: open.id })}
+          interest={stats.interest[open.id]}
+          onInterest={() => setInterestFor(open.id)}
         />
       ) : (
         <>
@@ -474,10 +560,19 @@ function Main() {
         onNewContact={() => setContactForm({ mode: 'add', then: 'flow' })}
         onSave={addEntry}
       />
+      <InterestSheet
+        contact={byId[interestFor]}
+        cur={cur}
+        money={money}
+        principal={interestFor ? entries.filter((e) => e.contactId === interestFor).reduce((a, e) => a + (e.type === 'gave' ? e.amount : -e.amount), 0) : 0}
+        onClose={() => setInterestFor(null)}
+        onSave={(cfg) => saveInterest(interestFor, cfg)}
+      />
       <StatementScreen
         state={statement}
         insets={insets}
         money={money}
+        interest={stats.interest}
         entries={entries}
         byId={byId}
         business={business}
@@ -545,10 +640,10 @@ function ActionButton({ icon, label, onPress }) {
   );
 }
 
-function WideButton({ icon, label, onPress }) {
+function WideButton({ icon, label, onPress, active }) {
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.wide, pressed && { backgroundColor: C.surface2, transform: [{ scale: 0.98 }] }]}>
-      <Feather name={icon} size={18} color={C.accent} />
+    <Pressable onPress={onPress} style={({ pressed }) => [s.wide, active && s.wideOn, pressed && { backgroundColor: C.surface2, transform: [{ scale: 0.98 }] }]}>
+      <Feather name={icon} size={17} color={C.accent} />
       <Text style={s.wideTxt}>{label}</Text>
     </Pressable>
   );
@@ -900,7 +995,7 @@ function SettingsTab({ insets, settings, onChange, counts, onErase }) {
 }
 
 // ───────────────────────── Contact ─────────────────────────
-function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onFlow, onRemind, onStatement, onInvoice }) {
+function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest }) {
   const rows = useMemo(() => {
     let run = 0;
     return [...entries]
@@ -956,8 +1051,11 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
       </View>
       <View style={[s.actionsRow, { marginTop: 10 }]}>
         <WideButton icon="file-text" label="Statement" onPress={onStatement} />
-        <WideButton icon="file-plus" label="New invoice" onPress={onInvoice} />
+        <WideButton icon="file-plus" label="Invoice" onPress={onInvoice} />
+        <WideButton icon="percent" label="Interest" onPress={onInterest} active={!!interest} />
       </View>
+
+      {!!interest && <InterestCard cfg={contact.interest} r={interest} money={money} onPress={onInterest} />}
 
       <Text style={s.sectionHead}>Activity</Text>
     </View>
@@ -1121,8 +1219,165 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, o
   );
 }
 
+// ───────────────────────── Interest ─────────────────────────
+function InterestCard({ cfg, r, money, onPress }) {
+  const daysToStart = Math.ceil((cfg.startDate - Date.now()) / DAY);
+  const dirColor = r.total > 0 ? C.pos : r.total < 0 ? C.neg : C.sub;
+  const status = !r.started
+    ? `Starts ${fmtDay(cfg.startDate)} · in ${daysToStart} day${daysToStart === 1 ? '' : 's'}`
+    : r.capped
+    ? `Limit of ${money(cfg.cap)} reached`
+    : r.perDay > 0
+    ? `Growing ${money(r.perDay)} per day`
+    : `Active since ${fmtDay(cfg.startDate)}`;
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [s.intCard, pressed && { backgroundColor: C.surface2 }]}>
+      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+        <View style={[s.txIcon, { width: 34, height: 34, backgroundColor: 'rgba(171,159,242,0.15)' }]}>
+          <Feather name="trending-up" size={16} color={C.accent} />
+        </View>
+        <View style={{ flex: 1, marginLeft: 12 }}>
+          <Text style={[s.rowTitle, { fontSize: 15 }]}>{interestLabel(cfg)}</Text>
+          <Text style={[s.rowSub, { marginTop: 2 }]}>{status}</Text>
+        </View>
+        <Feather name="chevron-right" size={18} color={C.faint} />
+      </View>
+      <View style={s.intSplit}>
+        <View style={{ flex: 1 }}>
+          <Text style={s.statLabel}>Principal</Text>
+          <Text style={[s.intVal, NUM]}>{money(r.principal)}</Text>
+        </View>
+        <View style={{ flex: 1, alignItems: 'flex-end' }}>
+          <Text style={s.statLabel}>Interest</Text>
+          <Text style={[s.intVal, NUM, { color: r.interest ? dirColor : C.sub }]}>{money(r.interest, r.interest !== 0)}</Text>
+        </View>
+      </View>
+    </Pressable>
+  );
+}
+
+function InterestSheet({ contact, cur, money, principal, onClose, onSave }) {
+  const [rate, setRate] = useState('');
+  const [period, setPeriod] = useState('month');
+  const [compound, setCompound] = useState(false);
+  const [startDays, setStartDays] = useState(30);
+  const [cap, setCap] = useState('');
+  const existing = contact?.interest;
+  useEffect(() => {
+    if (!contact) return;
+    const e = contact.interest;
+    setRate(e ? String(e.rate) : '');
+    setPeriod(e?.period || 'month');
+    setCompound(!!e?.compound);
+    setStartDays(e ? null : 30); // null = keep the saved start date
+    setCap(e?.cap ? String(e.cap) : '');
+  }, [contact?.id]);
+  if (!contact) return null;
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const startDate = startDays === null && existing ? existing.startDate : today.getTime() + (startDays || 0) * DAY;
+  const r = parseFloat(rate) || 0;
+  const per = INTEREST_PERIODS.find((p) => p.key === period);
+  const daily = r / 100 / per.days;
+  const capNum = parseFloat(cap) || 0;
+  const clean = (v) => v.replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1');
+  const first = contact.name.split(' ')[0];
+  const owes = principal > 0 ? `${first} owes you` : principal < 0 ? `you owe ${first}` : null;
+
+  const save = () => onSave({ enabled: true, rate: r, period, compound, startDate, cap: capNum > 0 ? capNum : null });
+
+  return (
+    <Sheet visible onClose={onClose}>
+      <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 560 }} showsVerticalScrollIndicator={false}>
+        <Text style={s.sheetTitle}>Interest · {first}</Text>
+        <Text style={[s.emptyHint, { textAlign: 'left', marginTop: -8, marginBottom: 14, paddingHorizontal: 4 }]}>
+          Applies to whatever is unpaid after the start date, whichever way the balance runs.
+        </Text>
+
+        <Text style={s.formLabel}>RATE</Text>
+        <View style={[s.card, s.cardRow, { paddingVertical: 2 }]}>
+          <TextInput
+            value={rate}
+            onChangeText={(v) => setRate(clean(v))}
+            keyboardType="decimal-pad"
+            placeholder="0"
+            placeholderTextColor={C.faint}
+            style={[s.rateInput, NUM]}
+            autoFocus={!existing}
+          />
+          <Text style={s.ratePct}>%</Text>
+          <Text style={[s.rowSub, { marginTop: 0, marginLeft: 10, flex: 1 }]}>{per.label}</Text>
+        </View>
+        <View style={{ marginTop: 10 }}>
+          <Segmented options={INTEREST_PERIODS.map((p) => ({ key: p.key, short: p.short }))} value={period} onChange={setPeriod} />
+        </View>
+
+        <Text style={s.formLabel}>TYPE</Text>
+        <Segmented
+          options={[
+            { key: 'simple', short: 'Simple' },
+            { key: 'compound', short: 'Compound' },
+          ]}
+          value={compound ? 'compound' : 'simple'}
+          onChange={(k) => setCompound(k === 'compound')}
+        />
+        <Text style={s.fieldNote}>{compound ? 'Interest is charged on the balance plus interest already added.' : 'Interest is charged on the unpaid amount only.'}</Text>
+
+        <Text style={s.formLabel}>STARTS IF UNPAID AFTER</Text>
+        <View style={s.filters2}>
+          {START_OPTIONS.map((d) => (
+            <Pressable key={d} onPress={() => setStartDays(d)} style={[s.filter, startDays === d && s.filterOn]}>
+              <Text style={[s.filterTxt, startDays === d && { color: C.onAccent }]}>{d === 0 ? 'Today' : `${d} days`}</Text>
+            </Pressable>
+          ))}
+        </View>
+        <Text style={s.fieldNote}>Interest starts {fmtDay(startDate)}.</Text>
+
+        <Text style={s.formLabel}>LIMIT (OPTIONAL)</Text>
+        <View style={[s.card, s.cardRow, { paddingVertical: 2 }]}>
+          <Text style={[s.groupText, { flex: 0, color: C.sub, marginRight: 6 }]}>{cur.symbol.trim()}</Text>
+          <TextInput
+            value={cap}
+            onChangeText={(v) => setCap(clean(v))}
+            keyboardType="decimal-pad"
+            placeholder="No limit"
+            placeholderTextColor={C.faint}
+            style={[s.itemInput, NUM, { flex: 1 }]}
+          />
+        </View>
+        <Text style={s.fieldNote}>Interest stops growing once it reaches this amount.</Text>
+
+        {r > 0 && principal !== 0 && (
+          <View style={s.preview}>
+            <Text style={s.previewTxt}>
+              Right now {owes} {money(principal)}. At {r}% {per.label} that adds about{' '}
+              <Text style={{ color: C.text, fontFamily: F.b }}>{money(Math.abs(principal) * daily)}</Text> per day
+              {' '}(<Text style={{ color: C.text, fontFamily: F.b }}>{money(Math.abs(principal) * daily * 30)}</Text> per 30 days)
+              {capNum > 0 ? `, up to ${money(capNum)} in total` : ''}.
+            </Text>
+          </View>
+        )}
+
+        <Pressable
+          disabled={!(r > 0)}
+          onPress={save}
+          style={({ pressed }) => [s.primary, { marginTop: 16 }, !(r > 0) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+        >
+          <Text style={s.primaryTxt}>{existing?.enabled ? 'Save changes' : 'Apply interest'}</Text>
+        </Pressable>
+        {existing?.enabled && (
+          <Pressable onPress={() => onSave({ ...existing, enabled: false })} style={({ pressed }) => [s.ghostBtn, pressed && { opacity: 0.7 }]}>
+            <Text style={[s.secondaryTxt, { color: C.neg }]}>Turn off interest</Text>
+          </Pressable>
+        )}
+      </ScrollView>
+    </Sheet>
+  );
+}
+
 // ───────────────────────── Statement ─────────────────────────
-function StatementScreen({ state, insets, money, entries, byId, business, onClose }) {
+function StatementScreen({ state, insets, money, interest, entries, byId, business, onClose }) {
   const [period, setPeriod] = useState('3M');
   const [busy, setBusy] = useState(false);
   const active = !!state;
@@ -1148,8 +1403,11 @@ function StatementScreen({ state, insets, money, entries, byId, business, onClos
         e.type === 'gave' ? (gave += e.amount) : (got += e.amount);
         return { ...e, run };
       });
-    return { p, start, opening, closing: run, gave, got, rows };
-  }, [state, period, entries, byId]);
+    // interest accrued to date (computed, not a ledger entry)
+    const ints = Object.entries(interest || {}).filter(([id]) => !state.contactId || id === state.contactId);
+    const accrued = Math.round(ints.reduce((a, [, r]) => a + r.interest, 0) * 100) / 100;
+    return { p, start, opening, closing: run + accrued, ledgerClosing: run, accrued, gave, got, rows };
+  }, [state, period, entries, byId, interest]);
 
   if (!state || !data) return null;
   const contact = state.contactId ? byId[state.contactId] : null;
@@ -1163,7 +1421,7 @@ function StatementScreen({ state, insets, money, entries, byId, business, onClos
       rangeLabel,
       periodLabel: data.p.label,
       generatedLabel: `${fmtDay(Date.now())}, ${fmtTime(Date.now())}`,
-      summary: { opening: data.opening, closing: data.closing, gave: data.gave, got: data.got },
+      summary: { opening: data.opening, closing: data.closing, gave: data.gave, got: data.got, interest: data.accrued },
       rows: data.rows.map((r) => ({
         date: fmtDay(r.date),
         contact: byId[r.contactId]?.name,
@@ -1174,6 +1432,7 @@ function StatementScreen({ state, insets, money, entries, byId, business, onClos
       })),
       isAll: !contact,
       money,
+      interestNote: contact?.interest?.enabled ? interestLabel(contact.interest) : contact ? '' : 'Per each contact\'s agreed terms',
     });
     pdfActions(html, `Settle_Statement_${safeName(scopeName)}_${period}.pdf`, setBusy);
   };
@@ -1203,6 +1462,7 @@ function StatementScreen({ state, insets, money, entries, byId, business, onClos
         <StatCard label="Closing balance" value={money(data.closing, data.closing < 0)} highlight />
         <StatCard label="Total given" value={money(data.gave)} color={C.neg} />
         <StatCard label="Total received" value={money(data.got)} color={C.pos} />
+        {data.accrued !== 0 && <StatCard label="Interest accrued to date" value={money(data.accrued, true)} color={C.accent} wide />}
       </View>
 
       <Text style={s.sectionHead}>
@@ -1242,9 +1502,9 @@ function StatementScreen({ state, insets, money, entries, byId, business, onClos
   );
 }
 
-function StatCard({ label, value, color, highlight }) {
+function StatCard({ label, value, color, highlight, wide }) {
   return (
-    <View style={[s.statCard, highlight && { backgroundColor: 'rgba(171,159,242,0.14)' }]}>
+    <View style={[s.statCard, highlight && { backgroundColor: 'rgba(171,159,242,0.14)' }, wide && { flexBasis: '100%' }]}>
       <Text style={s.statLabel}>{label}</Text>
       <Text style={[s.statValue, NUM, color && { color }]} numberOfLines={1} adjustsFontSizeToFit>
         {value}
@@ -1714,8 +1974,11 @@ function RemindSheet({ state, money, profile, debtors, stats, byId, onPick, onCl
   const c = state.contactId ? byId[state.contactId] : null;
   const bal = c ? stats.bal[c.id] || 0 : 0;
   const phone = digits(c?.phone);
+  const int = c ? stats.interest[c.id] : null;
   const msg = c
-    ? `Hi ${c.name.split(' ')[0]}, a friendly reminder that ${money(bal)} is outstanding${profile.trim() ? ` with ${profile.trim()}` : ''}. Thank you!`
+    ? `Hi ${c.name.split(' ')[0]}, a friendly reminder that ${money(bal)} is outstanding${profile.trim() ? ` with ${profile.trim()}` : ''}${
+        int && int.interest > 0 ? `, including ${money(int.interest)} interest (${interestLabel(c.interest)})` : ''
+      }. Thank you!`
     : '';
   const go = async (url) => {
     try {
@@ -1906,4 +2169,12 @@ const s = StyleSheet.create({
   sumRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 6 },
   sumLbl: { fontFamily: F.m, color: C.sub, fontSize: 14 },
   sumVal: { fontFamily: F.b, color: C.text, fontSize: 15, marginLeft: 10 },
+  wideOn: { backgroundColor: 'rgba(171,159,242,0.15)' },
+  intCard: { backgroundColor: C.surface, borderRadius: 18, marginHorizontal: 16, marginTop: 10, padding: 14 },
+  intSplit: { flexDirection: 'row', marginTop: 12, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line },
+  intVal: { fontFamily: F.x, color: C.text, fontSize: 18, marginTop: 4 },
+  rateInput: { fontFamily: F.x, color: C.text, fontSize: 30, paddingVertical: 8, minWidth: 60 },
+  ratePct: { fontFamily: F.x, color: C.sub, fontSize: 24, marginLeft: 2 },
+  fieldNote: { fontFamily: F.m, color: C.faint, fontSize: 12, marginTop: 8, paddingHorizontal: 4 },
+  ghostBtn: { alignItems: 'center', paddingVertical: 14, marginTop: 4 },
 });

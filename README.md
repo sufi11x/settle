@@ -8,6 +8,7 @@ A minimalist, wallet-style ledger for tracking who owes you and who you owe. Bui
 - Payment reminders by text message, WhatsApp or Share, plus one-tap call
 - Statements for 1, 3, 6, 9 or 12 months — opening/closing balance, totals, every transaction — saved or shared as PDF
 - Invoices: line items, tax, due dates, notes, paid/unpaid/overdue tracking, linked to balances, exported as PDF
+- Interest per contact: rate per day/week/month/year, simple or compound, start date if unpaid, optional limit; works both ways and payments settle interest first
 - 13 currencies (USD, GBP, EUR, CAD, AUD and more)
 - Private: all data stays on the device, no sign-up
 
