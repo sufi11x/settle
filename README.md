@@ -10,6 +10,11 @@ A minimalist, wallet-style ledger for tracking who owes you and who you owe. Bui
 - Invoices: line items, tax, due dates, notes, paid/unpaid/overdue tracking, linked to balances, exported as PDF
 - Interest per contact: rate per day/week/month/year, simple or compound, start date if unpaid, optional limit; works both ways and payments settle interest first
 - 13 currencies (USD, GBP, EUR, CAD, AUD and more)
+- Edit any transaction; record past dates (Today / Yesterday / pick a date)
+- Import contacts from the phone's address book
+- App lock with fingerprint, face or phone PIN
+- Reminder notifications: invoices due tomorrow / today / overdue, interest starting
+- Backup to a file (Drive, email, Files) and restore
 - Private: all data stays on the device, no sign-up
 
 ## Get the APK

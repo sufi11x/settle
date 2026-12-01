@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  AppState,
   BackHandler,
   FlatList,
   KeyboardAvoidingView,
@@ -21,6 +22,19 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { File, Paths } from 'expo-file-system';
 import { statementHTML, invoiceHTML } from './pdf';
+import DateTimePicker from '@react-native-community/datetimepicker';
+import {
+  isNative,
+  exportBackup,
+  pickBackup,
+  canLock,
+  authenticate,
+  pickPhoneContact,
+  openAndroidDatePicker,
+  enableNotifications,
+  rescheduleNotifications,
+  disableNotifications,
+} from './features';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
 import { Feather, FontAwesome } from '@expo/vector-icons';
@@ -285,7 +299,8 @@ function Main() {
   const [contacts, setContacts] = useState([]);
   const [entries, setEntries] = useState([]);
   const [invoices, setInvoices] = useState([]);
-  const [settings, setSettings] = useState({ currency: 'USD', name: '', email: '', address: '', nextInvoice: 1 });
+  const [settings, setSettings] = useState({ currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null });
+  const [locked, setLocked] = useState(false);
 
   const [tab, setTab] = useState('home');
   const [openId, setOpenId] = useState(null);
@@ -310,6 +325,7 @@ function Main() {
           setEntries(d.entries || []);
           setInvoices(d.invoices || []);
           setSettings((s) => ({ ...s, ...(d.settings || {}) }));
+          if (d.settings?.lock) setLocked(true);
         }
       } catch (e) {}
       setLoaded(true);
@@ -376,6 +392,32 @@ function Main() {
     [contacts, stats]
   );
 
+  useEffect(() => {
+    if (!loaded || !settings.notify) return;
+    const at9 = (ts, addDays = 0) => {
+      const d = new Date(ts + addDays * DAY);
+      d.setHours(9, 0, 0, 0);
+      return d.getTime();
+    };
+    const items = [];
+    for (const inv of invoices) {
+      const c = byId[inv.contactId];
+      if (!c || inv.status === 'paid') continue;
+      const due = dueDate(inv);
+      const body = `${c.name} · ${money(invoiceTotals(inv).total)}`;
+      if (inv.dueDays > 0) items.push({ date: at9(due, -1), title: `${inv.number} is due tomorrow`, body });
+      if (inv.dueDays > 0) items.push({ date: at9(due), title: `${inv.number} is due today`, body });
+      items.push({ date: at9(due, 1), title: `${inv.number} is overdue`, body: `${body} · Send a reminder?` });
+    }
+    for (const c of contacts) {
+      if (c.interest?.enabled && c.interest.startDate > Date.now()) {
+        items.push({ date: at9(c.interest.startDate), title: `Interest starts today · ${c.name}`, body: interestLabel(c.interest) });
+      }
+    }
+    const t = setTimeout(() => rescheduleNotifications(items).catch(() => {}), 800);
+    return () => clearTimeout(t);
+  }, [loaded, settings.notify, invoices, contacts, byId, money]);
+
   // actions
   const saveContact = (name, phone) => {
     if (contactForm?.mode === 'edit') {
@@ -389,9 +431,88 @@ function Main() {
     }
     setContactForm(null);
   };
-  const addEntry = (contactId, type, amount, note) => {
-    setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date: Date.now() }]);
+  const saveEntry = (contactId, type, amount, note, date, editId) => {
+    if (editId) setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date } : e)));
+    else setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date }]);
     setFlow(null);
+  };
+  const deleteEntryFromFlow = (id) =>
+    Alert.alert('Delete transaction?', 'This cannot be undone.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: () => (setEntries((es) => es.filter((e) => e.id !== id)), setFlow(null)) },
+    ]);
+
+  // ── App lock: on launch and after 60s in the background
+  const bgAt = useRef(0);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'background') bgAt.current = Date.now();
+      if (st === 'active' && settingsRef.current.lock && bgAt.current && Date.now() - bgAt.current > 60000) setLocked(true);
+    });
+    return () => sub.remove();
+  }, []);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const toggleLock = async (on) => {
+    if (!on) {
+      if (await authenticate('Confirm to turn off app lock')) setSettings((s) => ({ ...s, lock: false }));
+      return;
+    }
+    if (!(await canLock())) {
+      return Alert.alert('Set up a screen lock first', 'Add a fingerprint, face unlock or PIN in your phone settings, then turn on app lock.');
+    }
+    if (await authenticate('Confirm to turn on app lock')) setSettings((s) => ({ ...s, lock: true }));
+  };
+
+  // ── Backup & restore
+  const backup = async () => {
+    try {
+      await exportBackup({ contacts, entries, invoices, settings: { ...settings, lock: false } });
+      setSettings((s) => ({ ...s, lastBackup: Date.now() }));
+    } catch (e) {
+      Alert.alert('Backup failed', String(e?.message || e));
+    }
+  };
+  const restore = async () => {
+    try {
+      const d = await pickBackup();
+      if (!d) return;
+      Alert.alert(
+        'Restore this backup?',
+        `${d.contacts.length} contacts, ${d.entries.length} transactions and ${d.invoices.length} invoices${
+          d.exportedAt ? ` from ${fmtDay(d.exportedAt)}` : ''
+        }.\n\nThis replaces everything currently in the app.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Restore',
+            style: 'destructive',
+            onPress: () => {
+              setContacts(d.contacts);
+              setEntries(d.entries);
+              setInvoices(d.invoices);
+              setSettings((s) => ({ ...s, ...d.settings, lock: s.lock, notify: s.notify }));
+              setOpenId(null);
+              Alert.alert('Restored', 'Your data has been restored from the backup.');
+            },
+          },
+        ]
+      );
+    } catch (e) {
+      Alert.alert('Could not restore', String(e?.message || e));
+    }
+  };
+
+  // ── Notifications
+  const toggleNotify = async (on) => {
+    if (!on) {
+      setSettings((s) => ({ ...s, notify: false }));
+      disableNotifications().catch(() => {});
+      return;
+    }
+    const ok = await enableNotifications().catch(() => false);
+    if (ok) setSettings((s) => ({ ...s, notify: true }));
+    else Alert.alert('Notifications are off', 'Allow notifications for Settle in your phone settings to get reminders.');
   };
   const deleteEntry = (id) =>
     Alert.alert('Delete transaction?', 'This cannot be undone.', [
@@ -488,6 +609,7 @@ function Main() {
           onEdit={() => setContactForm({ mode: 'edit', id: open.id })}
           onDelete={() => deleteContact(open.id)}
           onDeleteEntry={deleteEntry}
+          onEditEntry={(e) => setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })}
           onFlow={(type) => setFlow({ type, contactId: open.id, fixed: true })}
           onRemind={() => setRemind({ contactId: open.id })}
           onStatement={() => setStatement({ contactId: open.id })}
@@ -519,6 +641,7 @@ function Main() {
                 entries={entries}
                 byId={byId}
                 onOpen={setOpenId}
+                onEditEntry={(e) => setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })}
                 onDeleteEntry={deleteEntry}
                 onStatement={() => setStatement({ contactId: null })}
               />
@@ -540,6 +663,10 @@ function Main() {
                 onChange={(p) => setSettings((s) => ({ ...s, ...p }))}
                 counts={{ contacts: contacts.length, entries: entries.length, invoices: invoices.length }}
                 onErase={eraseAll}
+                onBackup={backup}
+                onRestore={restore}
+                onToggleLock={toggleLock}
+                onToggleNotify={toggleNotify}
               />
             )}
           </View>
@@ -558,7 +685,9 @@ function Main() {
         onClose={() => setFlow(null)}
         onPick={(contactId) => setFlow((f) => ({ ...f, contactId }))}
         onNewContact={() => setContactForm({ mode: 'add', then: 'flow' })}
-        onSave={addEntry}
+        editing={flow?.editId ? entries.find((e) => e.id === flow.editId) : null}
+        onSave={saveEntry}
+        onDelete={deleteEntryFromFlow}
       />
       <InterestSheet
         contact={byId[interestFor]}
@@ -617,6 +746,7 @@ function Main() {
         onPick={(contactId) => setRemind({ contactId })}
         onClose={() => setRemind(null)}
       />
+      {locked && settings.lock && <LockScreen insets={insets} onUnlock={() => setLocked(false)} />}
     </View>
   );
 }
@@ -828,7 +958,7 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
 }
 
 // ───────────────────────── Activity ─────────────────────────
-function ActivityTab({ insets, money, entries, byId, onOpen, onDeleteEntry, onStatement }) {
+function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDeleteEntry, onStatement }) {
   const sections = useMemo(() => {
     const groups = {};
     const order = [];
@@ -875,7 +1005,7 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onDeleteEntry, onSt
             item={item}
             money={money}
             title={`${item.type === 'gave' ? 'Gave to' : 'Received from'} ${c.name.split(' ')[0]}`}
-            onPress={() => onOpen(c.id)}
+            onPress={() => onEditEntry(item)}
             onLongPress={() => onDeleteEntry(item.id)}
           />
         );
@@ -911,7 +1041,9 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
 }
 
 // ───────────────────────── Settings ─────────────────────────
-function SettingsTab({ insets, settings, onChange, counts, onErase }) {
+function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, onRestore, onToggleLock, onToggleNotify }) {
+  const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
+  const [curOpen, setCurOpen] = useState(false);
   return (
     <ScrollView contentContainerStyle={{ paddingBottom: 30 }} keyboardShouldPersistTaps="handled">
       <Text style={[s.pageTitle, { paddingTop: insets.top + 14 }]}>Settings</Text>
@@ -955,28 +1087,78 @@ function SettingsTab({ insets, settings, onChange, counts, onErase }) {
 
       <Text style={s.groupLabel}>CURRENCY</Text>
       <View style={s.group}>
-        {CURRENCIES.map((c, i) => {
-          const on = c.code === settings.currency;
-          return (
-            <Pressable
-              key={c.code}
-              onPress={() => onChange({ currency: c.code })}
-              style={({ pressed }) => [s.groupRow, i > 0 && s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
-            >
-              <Text style={s.curSym}>{c.symbol.trim()}</Text>
-              <Text style={s.groupText}>{c.name}</Text>
-              {on ? <Feather name="check" size={18} color={C.accent} /> : <Text style={s.curCode}>{c.code}</Text>}
-            </Pressable>
-          );
-        })}
+        <Pressable onPress={() => setCurOpen(true)} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+          <Text style={s.curSym}>{(CURRENCIES.find((c) => c.code === settings.currency) || CURRENCIES[0]).symbol.trim()}</Text>
+          <Text style={s.groupText}>{(CURRENCIES.find((c) => c.code === settings.currency) || CURRENCIES[0]).name}</Text>
+          <Text style={s.curCode}>{settings.currency}</Text>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
       </View>
+      <Sheet visible={curOpen} onClose={() => setCurOpen(false)}>
+        <Text style={s.sheetTitle}>Currency</Text>
+        <ScrollView style={{ maxHeight: 420 }} showsVerticalScrollIndicator={false}>
+          {CURRENCIES.map((c) => {
+            const on = c.code === settings.currency;
+            return (
+              <Pressable
+                key={c.code}
+                onPress={() => (onChange({ currency: c.code }), setCurOpen(false))}
+                style={({ pressed }) => [s.sheetRow, { paddingVertical: 13 }, pressed && { backgroundColor: C.surface2 }]}
+              >
+                <Text style={s.curSym}>{c.symbol.trim()}</Text>
+                <Text style={s.groupText}>{c.name}</Text>
+                {on ? <Feather name="check" size={18} color={C.accent} /> : <Text style={s.curCode}>{c.code}</Text>}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </Sheet>
 
-      <Text style={s.groupLabel}>DATA</Text>
+      <Text style={s.groupLabel}>SECURITY & ALERTS</Text>
       <View style={s.group}>
         <View style={s.groupRow}>
           <Feather name="lock" size={18} color={C.sub} />
-          <Text style={s.groupText}>Stored privately on this device</Text>
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>App lock</Text>
+            <Text style={s.groupSub}>Fingerprint, face or phone PIN</Text>
+          </View>
+          <Switch value={!!settings.lock} onValueChange={onToggleLock} {...sw} />
         </View>
+        <View style={[s.groupRow, s.groupDivider]}>
+          <Feather name="bell" size={18} color={C.sub} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Reminders</Text>
+            <Text style={s.groupSub}>Invoices due & overdue, interest starting</Text>
+          </View>
+          <Switch value={!!settings.notify} onValueChange={onToggleNotify} {...sw} />
+        </View>
+      </View>
+
+      <Text style={s.groupLabel}>BACKUP</Text>
+      <View style={s.group}>
+        <Pressable onPress={onBackup} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+          <Feather name="upload-cloud" size={18} color={C.accent} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Back up now</Text>
+            <Text style={[s.groupSub, !settings.lastBackup && counts.entries > 0 && { color: C.neg }]}>
+              {settings.lastBackup ? `Last backup ${fmtShort(settings.lastBackup)}` : counts.entries > 0 ? 'Never backed up' : 'Save a backup file to Drive, email or Files'}
+            </Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
+        <Pressable onPress={onRestore} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+          <Feather name="download-cloud" size={18} color={C.sub} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Restore from backup</Text>
+            <Text style={s.groupSub}>Choose a Settle backup file</Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
+      </View>
+      <Text style={s.groupHint}>Your data lives only on this phone. Back up regularly and keep the file somewhere safe, like Google Drive.</Text>
+
+      <Text style={s.groupLabel}>DATA</Text>
+      <View style={s.group}>
         <View style={[s.groupRow, s.groupDivider]}>
           <Feather name="database" size={18} color={C.sub} />
           <Text style={s.groupText}>
@@ -995,7 +1177,7 @@ function SettingsTab({ insets, settings, onChange, counts, onErase }) {
 }
 
 // ───────────────────────── Contact ─────────────────────────
-function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest }) {
+function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onEditEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest }) {
   const rows = useMemo(() => {
     let run = 0;
     return [...entries]
@@ -1068,14 +1250,15 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
       ListHeaderComponent={header}
       contentContainerStyle={{ paddingBottom: insets.bottom + 30 }}
       ListEmptyComponent={<Text style={s.noMatch}>No transactions yet.</Text>}
-      ListFooterComponent={rows.length ? <Text style={s.footHint}>Hold a transaction to delete it</Text> : null}
+      ListFooterComponent={rows.length ? <Text style={s.footHint}>Tap a transaction to edit · hold to delete</Text> : null}
       renderItem={({ item }) => (
         <TxRow
           item={item}
           money={money}
           title={item.note || (item.type === 'gave' ? 'Gave' : 'Received')}
           sub={fmtShort(item.date)}
-          extra={`Bal. ${money(item.run)}`}
+          extra={`Bal. ${money(item.run, item.run < 0)}`}
+          onPress={() => onEditEntry(item)}
           onLongPress={() => onDeleteEntry(item.id)}
         />
       )}
@@ -1084,17 +1267,47 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
 }
 
 // ───────────────────────── Entry flow (wallet-style send screen) ─────────────────────────
-function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, onPick, onNewContact, onSave }) {
+function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, onClose, onPick, onNewContact, onSave, onDelete }) {
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
   const [q, setQ] = useState('');
+  const [date, setDate] = useState(Date.now());
+  const [type, setType] = useState('gave');
+  const [iosPicker, setIosPicker] = useState(false);
   const active = !!flow;
   useEffect(() => {
-    if (active) setAmount(''), setNote(''), setQ('');
-  }, [active, flow?.type]);
+    if (!active) return;
+    setQ('');
+    setIosPicker(false);
+    if (editing) {
+      setAmount(String(editing.amount));
+      setNote(editing.note || '');
+      setDate(editing.date);
+      setType(editing.type);
+    } else {
+      setAmount('');
+      setNote('');
+      setDate(Date.now());
+      setType(flow.type);
+    }
+  }, [active, flow?.type, flow?.editId]);
 
   if (!flow) return null;
-  const gave = flow.type === 'gave';
+  const gave = type === 'gave';
+  const isToday = new Date(date).toDateString() === new Date().toDateString();
+  const isYesterday = new Date(date).toDateString() === new Date(Date.now() - DAY).toDateString();
+  // keep the current time of day when moving an entry to another date
+  const withTime = (dayTs) => {
+    const d = new Date(dayTs);
+    const n = new Date();
+    if (d.toDateString() === n.toDateString()) return n.getTime();
+    d.setHours(12, 0, 0, 0);
+    return d.getTime();
+  };
+  const pickDate = () => {
+    if (Platform.OS === 'android') openAndroidDatePicker(date, (ts) => setDate(withTime(ts)));
+    else if (Platform.OS === 'ios') setIosPicker(true);
+  };
   const contact = flow.contactId ? byId[flow.contactId] : null;
   const color = gave ? C.neg : C.pos;
 
@@ -1123,7 +1336,7 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, o
       <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: insets.top + 8, paddingBottom: insets.bottom + 12 }}>
         <View style={s.topBar}>
           {contact && !flow.fixed ? <IconBtn icon="chevron-left" size={24} onPress={() => onPick(null)} /> : <View style={{ width: 40 }} />}
-          <Text style={s.topTitle}>{gave ? 'You Gave' : 'You Received'}</Text>
+          <Text style={s.topTitle}>{editing ? 'Edit transaction' : gave ? 'You Gave' : 'You Received'}</Text>
           <IconBtn icon="x" onPress={onClose} />
         </View>
 
@@ -1168,6 +1381,18 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, o
           </View>
         ) : (
           <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+            {editing && (
+              <View style={{ paddingHorizontal: 60, marginTop: 10 }}>
+                <Segmented
+                  options={[
+                    { key: 'gave', short: 'Gave' },
+                    { key: 'got', short: 'Received' },
+                  ]}
+                  value={type}
+                  onChange={setType}
+                />
+              </View>
+            )}
             <View style={s.toChip}>
               <Avatar name={contact.name} size={26} />
               <Text style={s.toChipTxt} numberOfLines={1}>
@@ -1189,6 +1414,33 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, o
                 textAlign="center"
                 maxLength={60}
               />
+              <View style={s.dateRow}>
+                <Pressable onPress={() => setDate(withTime(Date.now()))} style={[s.dateChip, isToday && s.dateChipOn]}>
+                  <Text style={[s.dateChipTxt, isToday && { color: C.onAccent }]}>Today</Text>
+                </Pressable>
+                <Pressable onPress={() => setDate(withTime(Date.now() - DAY))} style={[s.dateChip, isYesterday && s.dateChipOn]}>
+                  <Text style={[s.dateChipTxt, isYesterday && { color: C.onAccent }]}>Yesterday</Text>
+                </Pressable>
+                <Pressable onPress={pickDate} style={[s.dateChip, !isToday && !isYesterday && s.dateChipOn]}>
+                  <Feather name="calendar" size={13} color={!isToday && !isYesterday ? C.onAccent : C.sub} />
+                  <Text style={[s.dateChipTxt, !isToday && !isYesterday && { color: C.onAccent }]}>
+                    {!isToday && !isYesterday ? fmtDay(date) : 'Pick date'}
+                  </Text>
+                </Pressable>
+              </View>
+              {iosPicker && (
+                <DateTimePicker
+                  value={new Date(date)}
+                  mode="date"
+                  display="inline"
+                  maximumDate={new Date()}
+                  themeVariant="dark"
+                  onChange={(e, d) => {
+                    if (d) setDate(withTime(d.getTime()));
+                    setIosPicker(false);
+                  }}
+                />
+              )}
             </View>
 
             <View style={s.keypad}>
@@ -1205,15 +1457,57 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, o
               ))}
             </View>
 
-            <Pressable
-              disabled={!(value > 0)}
-              onPress={() => onSave(contact.id, flow.type, Math.round(value * 100) / 100, note.trim())}
-              style={({ pressed }) => [s.primary, { marginHorizontal: 20 }, !(value > 0) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
-            >
-              <Text style={s.primaryTxt}>Confirm</Text>
-            </Pressable>
+            <View style={{ flexDirection: 'row', gap: 10, marginHorizontal: 20 }}>
+              {editing && (
+                <Pressable onPress={() => onDelete(editing.id)} style={({ pressed }) => [s.secondary, { paddingHorizontal: 18 }, pressed && { opacity: 0.8 }]}>
+                  <Feather name="trash-2" size={18} color={C.neg} />
+                </Pressable>
+              )}
+              <Pressable
+                disabled={!(value > 0)}
+                onPress={() => onSave(contact.id, type, Math.round(value * 100) / 100, note.trim(), date, editing?.id)}
+                style={({ pressed }) => [s.primary, { flex: 1 }, !(value > 0) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+              >
+                <Text style={s.primaryTxt}>{editing ? 'Save changes' : 'Confirm'}</Text>
+              </Pressable>
+            </View>
           </KeyboardAvoidingView>
         )}
+      </View>
+    </Modal>
+  );
+}
+
+// ───────────────────────── Lock ─────────────────────────
+function LockScreen({ insets, onUnlock }) {
+  const [busy, setBusy] = useState(false);
+  const tryUnlock = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (await authenticate()) onUnlock();
+    } finally {
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    const t = setTimeout(tryUnlock, 350);
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <Modal visible animationType="fade" onRequestClose={() => {}} statusBarTranslucent navigationBarTranslucent>
+      <View style={[s.lock, { paddingTop: insets.top, paddingBottom: insets.bottom + 30 }]}>
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+          <View style={s.lockLogo}>
+            <Text style={s.lockLogoTxt}>S</Text>
+          </View>
+          <Text style={s.lockTitle}>Settle is locked</Text>
+          <Text style={s.emptyHint}>Unlock with your fingerprint, face or PIN</Text>
+        </View>
+        <Pressable onPress={tryUnlock} style={({ pressed }) => [s.primary, s.primaryRow, { marginHorizontal: 24 }, pressed && { opacity: 0.85 }]}>
+          <Feather name="unlock" size={18} color={C.onAccent} />
+          <Text style={s.primaryTxt}>Unlock</Text>
+        </Pressable>
       </View>
     </Modal>
   );
@@ -1490,7 +1784,7 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
             const title = contact
               ? item.note || (item.type === 'gave' ? 'Gave' : 'Received')
               : `${item.type === 'gave' ? 'Gave to' : 'Received from'} ${c.name.split(' ')[0]}`;
-            return <TxRow item={item} money={money} title={title} sub={contact ? fmtShort(item.date) : item.note || fmtShort(item.date)} extra={`Bal. ${money(item.run)}`} />;
+            return <TxRow item={item} money={money} title={title} sub={contact ? fmtShort(item.date) : item.note || fmtShort(item.date)} extra={`Bal. ${money(item.run, item.run < 0)}`} />;
           }}
         />
         <Pressable disabled={busy} onPress={download} style={({ pressed }) => [s.primary, s.primaryRow, { marginHorizontal: 20 }, (pressed || busy) && { opacity: 0.8 }]}>
@@ -1949,7 +2243,23 @@ function ContactForm({ visible, initial, onCancel, onSave }) {
   return (
     <Sheet visible={visible} onClose={onCancel}>
       <Text style={s.sheetTitle}>{initial ? 'Edit contact' : 'New contact'}</Text>
-      <TextInput value={name} onChangeText={setName} placeholder="Full name" placeholderTextColor={C.faint} style={s.input} autoFocus autoCapitalize="words" />
+      {!initial && isNative && (
+        <Pressable
+          onPress={async () => {
+            try {
+              const c = await pickPhoneContact();
+              if (c) setName(c.name), setPhone(c.phone);
+            } catch (e) {
+              Alert.alert('Contacts unavailable', String(e?.message || e));
+            }
+          }}
+          style={({ pressed }) => [s.importBtn, pressed && { opacity: 0.8 }]}
+        >
+          <Feather name="book-open" size={17} color={C.accent} />
+          <Text style={s.linkTxt}>Import from phone contacts</Text>
+        </Pressable>
+      )}
+      <TextInput value={name} onChangeText={setName} placeholder="Full name" placeholderTextColor={C.faint} style={s.input} autoFocus={!!initial || !isNative} autoCapitalize="words" />
       <TextInput
         value={phone}
         onChangeText={setPhone}
@@ -2177,4 +2487,14 @@ const s = StyleSheet.create({
   ratePct: { fontFamily: F.x, color: C.sub, fontSize: 24, marginLeft: 2 },
   fieldNote: { fontFamily: F.m, color: C.faint, fontSize: 12, marginTop: 8, paddingHorizontal: 4 },
   ghostBtn: { alignItems: 'center', paddingVertical: 14, marginTop: 4 },
+  dateRow: { flexDirection: 'row', gap: 8, marginTop: 14 },
+  dateChip: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: C.surface },
+  dateChipOn: { backgroundColor: C.accent },
+  dateChipTxt: { fontFamily: F.s, color: C.sub, fontSize: 13 },
+  groupSub: { fontFamily: F.m, color: C.faint, fontSize: 12.5, marginTop: 2 },
+  importBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 13, borderRadius: 14, backgroundColor: 'rgba(171,159,242,0.12)', marginBottom: 12 },
+  lock: { flex: 1, backgroundColor: C.bg },
+  lockLogo: { width: 76, height: 76, borderRadius: 22, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
+  lockLogoTxt: { fontFamily: F.x, color: C.onAccent, fontSize: 38 },
+  lockTitle: { fontFamily: F.x, color: C.text, fontSize: 22, marginTop: 20 },
 });
