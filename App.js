@@ -12,10 +12,15 @@ import {
   SectionList,
   Share,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import * as Print from 'expo-print';
+import * as Sharing from 'expo-sharing';
+import { File, Paths } from 'expo-file-system';
+import { statementHTML, invoiceHTML } from './pdf';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
 import { Feather, FontAwesome } from '@expo/vector-icons';
@@ -102,7 +107,8 @@ const dayKey = (ts) => {
 };
 const fmtShort = (ts) => {
   const k = dayKey(ts);
-  return k === 'Today' || k === 'Yesterday' ? `${k}, ${fmtTime(ts)}` : `${k.replace(/, \d{4}$/, '')}, ${fmtTime(ts)}`;
+  if (k === 'Today' || k === 'Yesterday') return `${k}, ${fmtTime(ts)}`;
+  return new Date(ts).getFullYear() === new Date().getFullYear() ? `${k.replace(/, \d{4}$/, '')}, ${fmtTime(ts)}` : k;
 };
 const digits = (p) => (p || '').replace(/[^\d+]/g, '');
 const initials = (name) => name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase() || '').join('');
@@ -111,6 +117,88 @@ const colorFor = (name) => {
   for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return AVATAR[h % AVATAR.length];
 };
+const fmtDay = (ts) => {
+  const d = new Date(ts);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+};
+const DAY = 86400000;
+
+// Statement periods
+const PERIODS = [
+  { key: '1M', months: 1, label: 'Last month' },
+  { key: '3M', months: 3, label: 'Last 3 months' },
+  { key: '6M', months: 6, label: 'Last 6 months' },
+  { key: '9M', months: 9, label: 'Last 9 months' },
+  { key: '1Y', months: 12, label: 'Last 12 months' },
+];
+function periodStart(months) {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setMonth(d.getMonth() - months);
+  return d.getTime();
+}
+
+// Invoices
+const DUE_OPTIONS = [
+  { days: 0, label: 'On receipt' },
+  { days: 7, label: '7 days' },
+  { days: 14, label: '14 days' },
+  { days: 30, label: '30 days' },
+];
+const invNumber = (n) => `INV-${String(n).padStart(4, '0')}`;
+function invoiceTotals(inv) {
+  const subtotal = inv.items.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.price) || 0), 0);
+  const tax = Math.round(subtotal * (Number(inv.taxRate) || 0)) / 100;
+  return { subtotal, tax, total: Math.round((subtotal + tax) * 100) / 100 };
+}
+const dueDate = (inv) => inv.issueDate + inv.dueDays * DAY;
+function invoiceStatus(inv) {
+  if (inv.status === 'paid') return 'paid';
+  const endOfDue = new Date(dueDate(inv));
+  endOfDue.setHours(23, 59, 59, 999);
+  return Date.now() > endOfDue.getTime() ? 'overdue' : 'unpaid';
+}
+const STATUS_UI = {
+  paid: { label: 'Paid', color: '#1FE08C', bg: 'rgba(31,224,140,0.13)' },
+  unpaid: { label: 'Unpaid', color: '#AB9FF2', bg: 'rgba(171,159,242,0.15)' },
+  overdue: { label: 'Overdue', color: '#FF4D5E', bg: 'rgba(255,77,94,0.13)' },
+};
+
+// PDF: save via the system print dialog ("Save as PDF") or share the file.
+const safeName = (s) => s.replace(/[^\w\-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+async function sharePdf(html, filename) {
+  const { uri } = await Print.printToFileAsync({ html });
+  let out = uri;
+  try {
+    const src = new File(uri);
+    const dest = new File(Paths.cache, filename);
+    if (dest.exists) dest.delete();
+    src.move(dest);
+    out = dest.uri;
+  } catch (e) {}
+  if (await Sharing.isAvailableAsync()) {
+    await Sharing.shareAsync(out, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: filename });
+  } else {
+    Alert.alert('PDF ready', 'Sharing is not available on this device.');
+  }
+}
+function pdfActions(html, filename, setBusy) {
+  const run = async (fn) => {
+    try {
+      setBusy && setBusy(true);
+      await fn();
+    } catch (e) {
+      Alert.alert('Could not create PDF', String(e?.message || e));
+    } finally {
+      setBusy && setBusy(false);
+    }
+  };
+  Alert.alert(filename.replace(/_/g, ' ').replace(/\.pdf$/, ''), 'Save the PDF to your device or share it.', [
+    { text: 'Save as PDF', onPress: () => run(() => Print.printAsync({ html })) },
+    { text: 'Share PDF', onPress: () => run(() => sharePdf(html, filename)) },
+    { text: 'Cancel', style: 'cancel' },
+  ]);
+}
 
 // ───────────────────────── Root ─────────────────────────
 export default function App() {
@@ -136,13 +224,17 @@ function Main() {
   const [loaded, setLoaded] = useState(false);
   const [contacts, setContacts] = useState([]);
   const [entries, setEntries] = useState([]);
-  const [settings, setSettings] = useState({ currency: 'USD', name: '' });
+  const [invoices, setInvoices] = useState([]);
+  const [settings, setSettings] = useState({ currency: 'USD', name: '', email: '', address: '', nextInvoice: 1 });
 
   const [tab, setTab] = useState('home');
   const [openId, setOpenId] = useState(null);
   const [flow, setFlow] = useState(null); // {type:'gave'|'got', contactId|null, fixed?}
   const [contactForm, setContactForm] = useState(null); // {mode, id?, then?}
   const [remind, setRemind] = useState(null); // {contactId|null}
+  const [statement, setStatement] = useState(null); // {contactId|null}
+  const [invoiceForm, setInvoiceForm] = useState(null); // {contactId|null}
+  const [invoiceView, setInvoiceView] = useState(null); // invoice id
 
   const cur = CURRENCIES.find((c) => c.code === settings.currency) || CURRENCIES[0];
   const money = useMemo(() => makeMoney(cur), [cur]);
@@ -155,7 +247,8 @@ function Main() {
           const d = JSON.parse(raw);
           setContacts(d.contacts || []);
           setEntries(d.entries || []);
-          setSettings({ currency: 'USD', name: '', ...(d.settings || {}) });
+          setInvoices(d.invoices || []);
+          setSettings((s) => ({ ...s, ...(d.settings || {}) }));
         }
       } catch (e) {}
       setLoaded(true);
@@ -163,15 +256,18 @@ function Main() {
   }, []);
 
   useEffect(() => {
-    if (loaded) AsyncStorage.setItem(STORE_KEY, JSON.stringify({ contacts, entries, settings })).catch(() => {});
-  }, [contacts, entries, settings, loaded]);
+    if (loaded) AsyncStorage.setItem(STORE_KEY, JSON.stringify({ contacts, entries, invoices, settings })).catch(() => {});
+  }, [contacts, entries, invoices, settings, loaded]);
 
   const ref = useRef({});
-  ref.current = { flow, contactForm, remind, openId, tab };
+  ref.current = { flow, contactForm, remind, openId, tab, statement, invoiceForm, invoiceView };
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       const s = ref.current;
       if (s.contactForm) return setContactForm(null), true;
+      if (s.invoiceForm) return setInvoiceForm(null), true;
+      if (s.invoiceView) return setInvoiceView(null), true;
+      if (s.statement) return setStatement(null), true;
       if (s.flow) return setFlow(null), true;
       if (s.remind) return setRemind(null), true;
       if (s.openId) return setOpenId(null), true;
@@ -208,6 +304,7 @@ function Main() {
       const c = { id: uid(), name, phone, createdAt: Date.now() };
       setContacts((cs) => [c, ...cs]);
       if (contactForm?.then === 'flow') setFlow((f) => ({ ...f, contactId: c.id }));
+      else if (contactForm?.then === 'invoice') setInvoiceForm({ contactId: c.id });
       else setOpenId(c.id);
     }
     setContactForm(null);
@@ -231,14 +328,64 @@ function Main() {
           setOpenId(null);
           setContacts((cs) => cs.filter((c) => c.id !== id));
           setEntries((es) => es.filter((e) => e.contactId !== id));
+          setInvoices((iv) => iv.filter((i) => i.contactId !== id));
         },
       },
     ]);
   const eraseAll = () =>
-    Alert.alert('Erase all data?', 'Every contact and transaction on this device will be deleted.', [
+    Alert.alert('Erase all data?', 'Every contact, transaction and invoice on this device will be deleted.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Erase', style: 'destructive', onPress: () => (setContacts([]), setEntries([])) },
+      {
+        text: 'Erase',
+        style: 'destructive',
+        onPress: () => (setContacts([]), setEntries([]), setInvoices([]), setSettings((s) => ({ ...s, nextInvoice: 1 }))),
+      },
     ]);
+
+  // invoices
+  const createInvoice = (draft) => {
+    const id = uid();
+    const number = invNumber(settings.nextInvoice || 1);
+    const inv = { ...draft, id, number, issueDate: Date.now(), status: 'unpaid' };
+    const { total } = invoiceTotals(inv);
+    if (inv.addToBalance && total > 0) {
+      const entryId = uid();
+      inv.entryId = entryId;
+      setEntries((es) => [...es, { id: entryId, contactId: inv.contactId, type: 'gave', amount: total, note: `Invoice ${number}`, date: inv.issueDate, invoiceId: id }]);
+    }
+    setInvoices((iv) => [inv, ...iv]);
+    setSettings((s) => ({ ...s, nextInvoice: (s.nextInvoice || 1) + 1 }));
+    setInvoiceForm(null);
+    setInvoiceView(id);
+  };
+  const toggleInvoicePaid = (inv) => {
+    if (inv.status === 'paid') {
+      if (inv.paidEntryId) setEntries((es) => es.filter((e) => e.id !== inv.paidEntryId));
+      setInvoices((iv) => iv.map((i) => (i.id === inv.id ? { ...i, status: 'unpaid', paidDate: null, paidEntryId: null } : i)));
+    } else {
+      let paidEntryId = null;
+      if (inv.addToBalance) {
+        paidEntryId = uid();
+        const { total } = invoiceTotals(inv);
+        setEntries((es) => [...es, { id: paidEntryId, contactId: inv.contactId, type: 'got', amount: total, note: `Payment · ${inv.number}`, date: Date.now(), invoiceId: inv.id }]);
+      }
+      setInvoices((iv) => iv.map((i) => (i.id === inv.id ? { ...i, status: 'paid', paidDate: Date.now(), paidEntryId } : i)));
+    }
+  };
+  const deleteInvoice = (inv) =>
+    Alert.alert(`Delete ${inv.number}?`, inv.addToBalance ? 'Its transactions will also be removed from the balance.' : 'This cannot be undone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          setInvoiceView(null);
+          setEntries((es) => es.filter((e) => e.id !== inv.entryId && e.id !== inv.paidEntryId));
+          setInvoices((iv) => iv.filter((i) => i.id !== inv.id));
+        },
+      },
+    ]);
+  const business = { name: settings.name.trim(), email: (settings.email || '').trim(), address: (settings.address || '').trim() };
 
   if (!loaded) return <View style={{ flex: 1, backgroundColor: C.bg }} />;
 
@@ -259,6 +406,8 @@ function Main() {
           onDeleteEntry={deleteEntry}
           onFlow={(type) => setFlow({ type, contactId: open.id, fixed: true })}
           onRemind={() => setRemind({ contactId: open.id })}
+          onStatement={() => setStatement({ contactId: open.id })}
+          onInvoice={() => setInvoiceForm({ contactId: open.id })}
         />
       ) : (
         <>
@@ -278,14 +427,32 @@ function Main() {
               />
             )}
             {tab === 'activity' && (
-              <ActivityTab insets={insets} money={money} entries={entries} byId={byId} onOpen={setOpenId} onDeleteEntry={deleteEntry} />
+              <ActivityTab
+                insets={insets}
+                money={money}
+                entries={entries}
+                byId={byId}
+                onOpen={setOpenId}
+                onDeleteEntry={deleteEntry}
+                onStatement={() => setStatement({ contactId: null })}
+              />
+            )}
+            {tab === 'invoices' && (
+              <InvoicesTab
+                insets={insets}
+                money={money}
+                invoices={invoices}
+                byId={byId}
+                onNew={() => setInvoiceForm({ contactId: null })}
+                onOpen={setInvoiceView}
+              />
             )}
             {tab === 'settings' && (
               <SettingsTab
                 insets={insets}
                 settings={settings}
                 onChange={(p) => setSettings((s) => ({ ...s, ...p }))}
-                counts={{ contacts: contacts.length, entries: entries.length }}
+                counts={{ contacts: contacts.length, entries: entries.length, invoices: invoices.length }}
                 onErase={eraseAll}
               />
             )}
@@ -306,6 +473,38 @@ function Main() {
         onPick={(contactId) => setFlow((f) => ({ ...f, contactId }))}
         onNewContact={() => setContactForm({ mode: 'add', then: 'flow' })}
         onSave={addEntry}
+      />
+      <StatementScreen
+        state={statement}
+        insets={insets}
+        money={money}
+        entries={entries}
+        byId={byId}
+        business={business}
+        onClose={() => setStatement(null)}
+      />
+      <InvoiceForm
+        state={invoiceForm}
+        insets={insets}
+        cur={cur}
+        money={money}
+        contacts={sorted}
+        byId={byId}
+        nextNumber={invNumber(settings.nextInvoice || 1)}
+        onPick={(contactId) => setInvoiceForm({ contactId })}
+        onNewContact={() => setContactForm({ mode: 'add', then: 'invoice' })}
+        onClose={() => setInvoiceForm(null)}
+        onCreate={createInvoice}
+      />
+      <InvoiceView
+        invoice={invoices.find((i) => i.id === invoiceView)}
+        insets={insets}
+        money={money}
+        byId={byId}
+        business={business}
+        onClose={() => setInvoiceView(null)}
+        onTogglePaid={toggleInvoicePaid}
+        onDelete={deleteInvoice}
       />
       <ContactForm
         visible={!!contactForm}
@@ -346,6 +545,39 @@ function ActionButton({ icon, label, onPress }) {
   );
 }
 
+function WideButton({ icon, label, onPress }) {
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [s.wide, pressed && { backgroundColor: C.surface2, transform: [{ scale: 0.98 }] }]}>
+      <Feather name={icon} size={18} color={C.accent} />
+      <Text style={s.wideTxt}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function Segmented({ options, value, onChange }) {
+  return (
+    <View style={s.seg}>
+      {options.map((o) => {
+        const on = o.key === value;
+        return (
+          <Pressable key={o.key} onPress={() => onChange(o.key)} style={[s.segItem, on && s.segOn]}>
+            <Text style={[s.segTxt, on && { color: C.onAccent }]}>{o.short || o.key}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function StatusPill({ status }) {
+  const u = STATUS_UI[status];
+  return (
+    <View style={[s.pill, { marginTop: 0, backgroundColor: u.bg }]}>
+      <Text style={[s.pillTxt, { color: u.color }]}>{u.label}</Text>
+    </View>
+  );
+}
+
 function IconBtn({ icon, onPress, size = 20 }) {
   return (
     <Pressable onPress={onPress} hitSlop={10} style={({ pressed }) => [s.iconBtn, pressed && { backgroundColor: C.surface2 }]}>
@@ -366,6 +598,7 @@ function TabBar({ insets, tab, setTab }) {
   const items = [
     ['home', 'grid'],
     ['activity', 'activity'],
+    ['invoices', 'file-text'],
     ['settings', 'settings'],
   ];
   return (
@@ -500,7 +733,7 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
 }
 
 // ───────────────────────── Activity ─────────────────────────
-function ActivityTab({ insets, money, entries, byId, onOpen, onDeleteEntry }) {
+function ActivityTab({ insets, money, entries, byId, onOpen, onDeleteEntry, onStatement }) {
   const sections = useMemo(() => {
     const groups = {};
     const order = [];
@@ -519,7 +752,17 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onDeleteEntry }) {
       keyExtractor={(e) => e.id}
       stickySectionHeadersEnabled={false}
       contentContainerStyle={{ paddingBottom: 24 }}
-      ListHeaderComponent={<Text style={[s.pageTitle, { paddingTop: insets.top + 14 }]}>Activity</Text>}
+      ListHeaderComponent={
+        <View>
+          <View style={[s.pageHead, { paddingTop: insets.top + 14 }]}>
+            <Text style={[s.pageTitle, { paddingHorizontal: 0, marginBottom: 0 }]}>Activity</Text>
+            <Pressable onPress={onStatement} style={({ pressed }) => [s.chipBtn, pressed && { opacity: 0.8 }]}>
+              <Feather name="file-text" size={15} color={C.onAccent} />
+              <Text style={s.chipBtnTxt}>Statement</Text>
+            </Pressable>
+          </View>
+        </View>
+      }
       ListEmptyComponent={
         <View style={s.empty}>
           <View style={s.emptyIcon}>
@@ -590,8 +833,30 @@ function SettingsTab({ insets, settings, onChange, counts, onErase }) {
             style={s.groupInput}
           />
         </View>
+        <View style={[s.groupRow, s.groupDivider]}>
+          <Feather name="mail" size={18} color={C.sub} />
+          <TextInput
+            value={settings.email}
+            onChangeText={(v) => onChange({ email: v })}
+            placeholder="Email (shown on invoices)"
+            placeholderTextColor={C.faint}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            style={s.groupInput}
+          />
+        </View>
+        <View style={[s.groupRow, s.groupDivider]}>
+          <Feather name="map-pin" size={18} color={C.sub} />
+          <TextInput
+            value={settings.address}
+            onChangeText={(v) => onChange({ address: v })}
+            placeholder="Address (shown on invoices)"
+            placeholderTextColor={C.faint}
+            style={s.groupInput}
+          />
+        </View>
       </View>
-      <Text style={s.groupHint}>Shown on your home screen and in payment reminders.</Text>
+      <Text style={s.groupHint}>Used in reminders, statements and invoices.</Text>
 
       <Text style={s.groupLabel}>CURRENCY</Text>
       <View style={s.group}>
@@ -620,7 +885,7 @@ function SettingsTab({ insets, settings, onChange, counts, onErase }) {
         <View style={[s.groupRow, s.groupDivider]}>
           <Feather name="database" size={18} color={C.sub} />
           <Text style={s.groupText}>
-            {counts.contacts} contacts · {counts.entries} transactions
+            {counts.contacts} contacts · {counts.entries} transactions · {counts.invoices} invoices
           </Text>
         </View>
         <Pressable onPress={onErase} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
@@ -635,7 +900,7 @@ function SettingsTab({ insets, settings, onChange, counts, onErase }) {
 }
 
 // ───────────────────────── Contact ─────────────────────────
-function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onFlow, onRemind }) {
+function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onFlow, onRemind, onStatement, onInvoice }) {
   const rows = useMemo(() => {
     let run = 0;
     return [...entries]
@@ -660,7 +925,14 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
         <Text style={s.topTitle} numberOfLines={1}>
           {contact.name}
         </Text>
-        <IconBtn icon="more-horizontal" onPress={more} />
+        <View style={{ flexDirection: 'row' }}>
+          <IconBtn
+            icon="phone"
+            size={18}
+            onPress={() => (phone ? Linking.openURL(`tel:${phone}`).catch(() => {}) : Alert.alert('No phone number', 'Edit this contact to add one.'))}
+          />
+          <IconBtn icon="more-horizontal" onPress={more} />
+        </View>
       </View>
 
       <View style={[s.balanceWrap, { paddingTop: 18 }]}>
@@ -681,11 +953,10 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
         <ActionButton icon="arrow-up-right" label="Gave" onPress={() => onFlow('gave')} />
         <ActionButton icon="arrow-down-left" label="Received" onPress={() => onFlow('got')} />
         <ActionButton icon="bell" label="Remind" onPress={onRemind} />
-        <ActionButton
-          icon="phone"
-          label="Call"
-          onPress={() => (phone ? Linking.openURL(`tel:${phone}`).catch(() => {}) : Alert.alert('No phone number', 'Edit this contact to add one.'))}
-        />
+      </View>
+      <View style={[s.actionsRow, { marginTop: 10 }]}>
+        <WideButton icon="file-text" label="Statement" onPress={onStatement} />
+        <WideButton icon="file-plus" label="New invoice" onPress={onInvoice} />
       </View>
 
       <Text style={s.sectionHead}>Activity</Text>
@@ -845,6 +1116,548 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, onClose, o
             </Pressable>
           </KeyboardAvoidingView>
         )}
+      </View>
+    </Modal>
+  );
+}
+
+// ───────────────────────── Statement ─────────────────────────
+function StatementScreen({ state, insets, money, entries, byId, business, onClose }) {
+  const [period, setPeriod] = useState('3M');
+  const [busy, setBusy] = useState(false);
+  const active = !!state;
+  useEffect(() => {
+    if (active) setPeriod('3M');
+  }, [active]);
+
+  const data = useMemo(() => {
+    if (!state) return null;
+    const p = PERIODS.find((x) => x.key === period);
+    const start = periodStart(p.months);
+    const scoped = entries.filter((e) => byId[e.contactId] && (!state.contactId || e.contactId === state.contactId));
+    const sign = (e) => (e.type === 'gave' ? e.amount : -e.amount);
+    const opening = scoped.filter((e) => e.date < start).reduce((a, e) => a + sign(e), 0);
+    let run = opening;
+    let gave = 0;
+    let got = 0;
+    const rows = scoped
+      .filter((e) => e.date >= start)
+      .sort((a, b) => a.date - b.date)
+      .map((e) => {
+        run += sign(e);
+        e.type === 'gave' ? (gave += e.amount) : (got += e.amount);
+        return { ...e, run };
+      });
+    return { p, start, opening, closing: run, gave, got, rows };
+  }, [state, period, entries, byId]);
+
+  if (!state || !data) return null;
+  const contact = state.contactId ? byId[state.contactId] : null;
+  const scopeName = contact ? contact.name : 'All contacts';
+  const rangeLabel = `${fmtDay(data.start)} – ${fmtDay(Date.now())}`;
+
+  const download = () => {
+    const html = statementHTML({
+      business,
+      scopeName,
+      rangeLabel,
+      periodLabel: data.p.label,
+      generatedLabel: `${fmtDay(Date.now())}, ${fmtTime(Date.now())}`,
+      summary: { opening: data.opening, closing: data.closing, gave: data.gave, got: data.got },
+      rows: data.rows.map((r) => ({
+        date: fmtDay(r.date),
+        contact: byId[r.contactId]?.name,
+        desc: r.note || (r.type === 'gave' ? 'Amount given' : 'Payment received'),
+        type: r.type,
+        amount: r.amount,
+        run: r.run,
+      })),
+      isAll: !contact,
+      money,
+    });
+    pdfActions(html, `Settle_Statement_${safeName(scopeName)}_${period}.pdf`, setBusy);
+  };
+
+  const header = (
+    <View>
+      <View style={s.toChip}>
+        {contact ? (
+          <Avatar name={contact.name} size={26} />
+        ) : (
+          <View style={[s.txIcon, { width: 26, height: 26, backgroundColor: C.accent }]}>
+            <Feather name="users" size={13} color={C.onAccent} />
+          </View>
+        )}
+        <Text style={s.toChipTxt} numberOfLines={1}>
+          {scopeName}
+        </Text>
+      </View>
+
+      <View style={{ paddingHorizontal: 16, marginTop: 22 }}>
+        <Segmented options={PERIODS} value={period} onChange={setPeriod} />
+        <Text style={s.rangeTxt}>{rangeLabel}</Text>
+      </View>
+
+      <View style={s.statGrid}>
+        <StatCard label="Opening balance" value={money(data.opening, data.opening < 0)} />
+        <StatCard label="Closing balance" value={money(data.closing, data.closing < 0)} highlight />
+        <StatCard label="Total given" value={money(data.gave)} color={C.neg} />
+        <StatCard label="Total received" value={money(data.got)} color={C.pos} />
+      </View>
+
+      <Text style={s.sectionHead}>
+        {data.rows.length} transaction{data.rows.length === 1 ? '' : 's'}
+      </Text>
+    </View>
+  );
+
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
+      <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: insets.top + 8, paddingBottom: insets.bottom + 12 }}>
+        <View style={s.topBar}>
+          <View style={{ width: 40 }} />
+          <Text style={s.topTitle}>Statement</Text>
+          <IconBtn icon="x" onPress={onClose} />
+        </View>
+        <FlatList
+          data={[...data.rows].reverse()}
+          keyExtractor={(e) => e.id}
+          ListHeaderComponent={header}
+          ListEmptyComponent={<Text style={s.noMatch}>No transactions in this period.</Text>}
+          contentContainerStyle={{ paddingBottom: 16 }}
+          renderItem={({ item }) => {
+            const c = byId[item.contactId];
+            const title = contact
+              ? item.note || (item.type === 'gave' ? 'Gave' : 'Received')
+              : `${item.type === 'gave' ? 'Gave to' : 'Received from'} ${c.name.split(' ')[0]}`;
+            return <TxRow item={item} money={money} title={title} sub={contact ? fmtShort(item.date) : item.note || fmtShort(item.date)} extra={`Bal. ${money(item.run)}`} />;
+          }}
+        />
+        <Pressable disabled={busy} onPress={download} style={({ pressed }) => [s.primary, s.primaryRow, { marginHorizontal: 20 }, (pressed || busy) && { opacity: 0.8 }]}>
+          <Feather name="download" size={18} color={C.onAccent} />
+          <Text style={s.primaryTxt}>{busy ? 'Preparing PDF…' : 'Download PDF'}</Text>
+        </Pressable>
+      </View>
+    </Modal>
+  );
+}
+
+function StatCard({ label, value, color, highlight }) {
+  return (
+    <View style={[s.statCard, highlight && { backgroundColor: 'rgba(171,159,242,0.14)' }]}>
+      <Text style={s.statLabel}>{label}</Text>
+      <Text style={[s.statValue, NUM, color && { color }]} numberOfLines={1} adjustsFontSizeToFit>
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+// ───────────────────────── Invoices ─────────────────────────
+function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
+  const [filter, setFilter] = useState('all');
+  const list = invoices
+    .filter((i) => byId[i.contactId])
+    .map((i) => ({ ...i, st: invoiceStatus(i), t: invoiceTotals(i).total }))
+    .filter((i) => filter === 'all' || (filter === 'paid' ? i.st === 'paid' : i.st !== 'paid'))
+    .sort((a, b) => b.issueDate - a.issueDate);
+  const all = invoices.filter((i) => byId[i.contactId]).map((i) => ({ st: invoiceStatus(i), t: invoiceTotals(i).total }));
+  const outstanding = all.filter((i) => i.st !== 'paid').reduce((a, i) => a + i.t, 0);
+  const paid = all.filter((i) => i.st === 'paid').reduce((a, i) => a + i.t, 0);
+  const overdue = all.filter((i) => i.st === 'overdue').length;
+
+  return (
+    <FlatList
+      data={list}
+      keyExtractor={(i) => i.id}
+      contentContainerStyle={{ paddingBottom: 24 }}
+      ListHeaderComponent={
+        <View>
+          <View style={[s.pageHead, { paddingTop: insets.top + 14 }]}>
+            <Text style={[s.pageTitle, { paddingHorizontal: 0, marginBottom: 0 }]}>Invoices</Text>
+            <Pressable onPress={onNew} style={({ pressed }) => [s.chipBtn, pressed && { opacity: 0.8 }]}>
+              <Feather name="plus" size={16} color={C.onAccent} />
+              <Text style={s.chipBtnTxt}>New</Text>
+            </Pressable>
+          </View>
+          <View style={s.statGrid}>
+            <StatCard label="Outstanding" value={money(outstanding)} highlight />
+            <StatCard label="Paid" value={money(paid)} color={C.pos} />
+          </View>
+          {overdue > 0 && (
+            <View style={s.alertRow}>
+              <Feather name="alert-circle" size={16} color={C.neg} />
+              <Text style={s.alertTxt}>
+                {overdue} invoice{overdue > 1 ? 's are' : ' is'} overdue
+              </Text>
+            </View>
+          )}
+          <View style={s.filters}>
+            {[
+              ['all', 'All'],
+              ['unpaid', 'Unpaid'],
+              ['paid', 'Paid'],
+            ].map(([k, label]) => (
+              <Pressable key={k} onPress={() => setFilter(k)} style={[s.filter, filter === k && s.filterOn]}>
+                <Text style={[s.filterTxt, filter === k && { color: C.onAccent }]}>{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      }
+      ListEmptyComponent={
+        invoices.length === 0 ? (
+          <View style={s.empty}>
+            <View style={s.emptyIcon}>
+              <Feather name="file-text" size={26} color={C.accent} />
+            </View>
+            <Text style={s.emptyTitle}>No invoices yet</Text>
+            <Text style={s.emptyHint}>Create a professional invoice in seconds{'\n'}and share it as a PDF.</Text>
+            <Pressable onPress={onNew} style={({ pressed }) => [s.primary, { marginTop: 22, paddingHorizontal: 28 }, pressed && { opacity: 0.85 }]}>
+              <Text style={s.primaryTxt}>Create invoice</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <Text style={s.noMatch}>Nothing here.</Text>
+        )
+      }
+      renderItem={({ item }) => {
+        const c = byId[item.contactId];
+        const u = STATUS_UI[item.st];
+        return (
+          <Pressable onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
+            <Avatar name={c.name} />
+            <View style={{ flex: 1, marginLeft: 14 }}>
+              <Text style={s.rowTitle} numberOfLines={1}>
+                {c.name}
+              </Text>
+              <Text style={s.rowSub}>
+                {item.number} · {item.st === 'paid' ? `Paid ${fmtDay(item.paidDate || item.issueDate)}` : `Due ${fmtDay(dueDate(item))}`}
+              </Text>
+            </View>
+            <View style={{ alignItems: 'flex-end' }}>
+              <Text style={[s.rowAmt, NUM]}>{money(item.t)}</Text>
+              <Text style={[s.rowDelta, { color: u.color }]}>{u.label}</Text>
+            </View>
+          </Pressable>
+        );
+      }}
+    />
+  );
+}
+
+const blankItem = () => ({ key: uid(), desc: '', qty: '1', price: '' });
+
+function InvoiceForm({ state, insets, cur, money, contacts, byId, nextNumber, onPick, onNewContact, onClose, onCreate }) {
+  const [items, setItems] = useState([blankItem()]);
+  const [dueDays, setDueDays] = useState(14);
+  const [taxRate, setTaxRate] = useState('');
+  const [notes, setNotes] = useState('');
+  const [addToBalance, setAddToBalance] = useState(true);
+  const [picking, setPicking] = useState(false);
+  const active = !!state;
+  useEffect(() => {
+    if (active) {
+      setItems([blankItem()]);
+      setDueDays(14);
+      setTaxRate('');
+      setNotes('');
+      setAddToBalance(true);
+      setPicking(false);
+    }
+  }, [active]);
+  useEffect(() => setPicking(false), [state?.contactId]);
+
+  if (!state) return null;
+  const contact = state.contactId ? byId[state.contactId] : null;
+  const clean = (v) => v.replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1');
+  const parsed = {
+    items: items.map((it) => ({ desc: it.desc.trim(), qty: parseFloat(it.qty) || 0, price: parseFloat(it.price) || 0 })),
+    taxRate: parseFloat(taxRate) || 0,
+  };
+  const totals = invoiceTotals(parsed);
+  const valid = contact && totals.total > 0 && parsed.items.some((it) => it.qty * it.price > 0);
+  const update = (key, patch) => setItems((xs) => xs.map((x) => (x.key === key ? { ...x, ...patch } : x)));
+
+  const create = () =>
+    onCreate({
+      contactId: contact.id,
+      items: parsed.items.filter((it) => it.qty * it.price > 0 || it.desc),
+      taxRate: parsed.taxRate,
+      dueDays,
+      notes: notes.trim(),
+      addToBalance,
+    });
+
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
+      <KeyboardAvoidingView style={{ flex: 1, backgroundColor: C.bg }} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
+        <View style={{ flex: 1, paddingTop: insets.top + 8, paddingBottom: insets.bottom + 12 }}>
+          <View style={s.topBar}>
+            <View style={{ width: 40 }} />
+            <View style={{ flex: 1, alignItems: 'center' }}>
+              <Text style={[s.topTitle, { flex: 0 }]}>New invoice</Text>
+              <Text style={[s.rowSub, { marginTop: 1 }]}>{nextNumber}</Text>
+            </View>
+            <IconBtn icon="x" onPress={onClose} />
+          </View>
+
+          <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 20 }} keyboardShouldPersistTaps="handled">
+            <Text style={s.formLabel}>BILL TO</Text>
+            {contact && !picking ? (
+              <Pressable onPress={() => setPicking(true)} style={({ pressed }) => [s.card, s.cardRow, pressed && { backgroundColor: C.surface2 }]}>
+                <Avatar name={contact.name} size={38} />
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={s.rowTitle}>{contact.name}</Text>
+                  {!!contact.phone && <Text style={s.rowSub}>{contact.phone}</Text>}
+                </View>
+                <Text style={s.linkTxt}>Change</Text>
+              </Pressable>
+            ) : (
+              <View style={[s.card, { paddingVertical: 6 }]}>
+                <Pressable onPress={onNewContact} style={({ pressed }) => [s.cardRow, { paddingVertical: 8 }, pressed && { opacity: 0.7 }]}>
+                  <View style={[s.txIcon, { width: 38, height: 38, backgroundColor: 'rgba(171,159,242,0.15)' }]}>
+                    <Feather name="plus" size={18} color={C.accent} />
+                  </View>
+                  <Text style={[s.rowTitle, { marginLeft: 12, color: C.accent }]}>New client</Text>
+                </Pressable>
+                {contacts.map((c) => (
+                  <Pressable key={c.id} onPress={() => (onPick(c.id), setPicking(false))} style={({ pressed }) => [s.cardRow, { paddingVertical: 8 }, pressed && { opacity: 0.7 }]}>
+                    <Avatar name={c.name} size={38} />
+                    <Text style={[s.rowTitle, { marginLeft: 12, flex: 1 }]} numberOfLines={1}>
+                      {c.name}
+                    </Text>
+                    {contact?.id === c.id && <Feather name="check" size={18} color={C.accent} />}
+                  </Pressable>
+                ))}
+              </View>
+            )}
+
+            <Text style={s.formLabel}>ITEMS</Text>
+            {items.map((it, idx) => (
+              <View key={it.key} style={[s.card, { marginBottom: 10 }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <TextInput
+                    value={it.desc}
+                    onChangeText={(v) => update(it.key, { desc: v })}
+                    placeholder={`Item ${idx + 1} description`}
+                    placeholderTextColor={C.faint}
+                    style={[s.itemInput, { flex: 1, fontFamily: F.s }]}
+                  />
+                  {items.length > 1 && (
+                    <Pressable hitSlop={10} onPress={() => setItems((xs) => xs.filter((x) => x.key !== it.key))} style={{ paddingLeft: 10 }}>
+                      <Feather name="x" size={18} color={C.faint} />
+                    </Pressable>
+                  )}
+                </View>
+                <View style={s.itemRow}>
+                  <View style={s.itemField}>
+                    <Text style={s.itemLbl}>Qty</Text>
+                    <TextInput value={it.qty} onChangeText={(v) => update(it.key, { qty: clean(v) })} keyboardType="decimal-pad" style={[s.itemInput, NUM]} />
+                  </View>
+                  <View style={[s.itemField, { flex: 1.6 }]}>
+                    <Text style={s.itemLbl}>Price ({cur.symbol.trim()})</Text>
+                    <TextInput
+                      value={it.price}
+                      onChangeText={(v) => update(it.key, { price: clean(v) })}
+                      keyboardType="decimal-pad"
+                      placeholder="0.00"
+                      placeholderTextColor={C.faint}
+                      style={[s.itemInput, NUM]}
+                    />
+                  </View>
+                  <View style={[s.itemField, { flex: 1.6, alignItems: 'flex-end' }]}>
+                    <Text style={s.itemLbl}>Amount</Text>
+                    <Text style={[s.itemAmt, NUM]} numberOfLines={1}>
+                      {money((parseFloat(it.qty) || 0) * (parseFloat(it.price) || 0))}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            ))}
+            <Pressable onPress={() => setItems((xs) => [...xs, blankItem()])} style={({ pressed }) => [s.addItem, pressed && { opacity: 0.7 }]}>
+              <Feather name="plus" size={16} color={C.accent} />
+              <Text style={s.linkTxt}>Add item</Text>
+            </Pressable>
+
+            <Text style={s.formLabel}>PAYMENT DUE</Text>
+            <View style={s.filters2}>
+              {DUE_OPTIONS.map((o) => (
+                <Pressable key={o.days} onPress={() => setDueDays(o.days)} style={[s.filter, dueDays === o.days && s.filterOn]}>
+                  <Text style={[s.filterTxt, dueDays === o.days && { color: C.onAccent }]}>{o.label}</Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <Text style={s.formLabel}>DETAILS</Text>
+            <View style={s.card}>
+              <View style={s.cardRow}>
+                <Text style={[s.groupText, { flex: 1 }]}>Tax rate</Text>
+                <TextInput
+                  value={taxRate}
+                  onChangeText={(v) => setTaxRate(clean(v))}
+                  keyboardType="decimal-pad"
+                  placeholder="0"
+                  placeholderTextColor={C.faint}
+                  style={[s.itemInput, NUM, { width: 70, textAlign: 'right' }]}
+                />
+                <Text style={[s.groupText, { flex: 0, marginLeft: 6 }]}>%</Text>
+              </View>
+              <View style={[s.cardRow, s.groupDivider, { paddingVertical: 4 }]}>
+                <TextInput
+                  value={notes}
+                  onChangeText={setNotes}
+                  placeholder="Notes or payment details (optional)"
+                  placeholderTextColor={C.faint}
+                  multiline
+                  style={[s.itemInput, { flex: 1, minHeight: 44 }]}
+                />
+              </View>
+              <View style={[s.cardRow, s.groupDivider]}>
+                <Text style={[s.groupText, { flex: 1 }]} numberOfLines={2}>
+                  Add to {contact ? contact.name.split(' ')[0] + "'s" : 'client'} balance
+                </Text>
+                <Switch value={addToBalance} onValueChange={setAddToBalance} trackColor={{ true: C.accent, false: C.surface2 }} thumbColor="#fff" />
+              </View>
+            </View>
+
+            <View style={[s.card, { marginTop: 18 }]}>
+              <View style={s.sumRow}>
+                <Text style={s.sumLbl}>Subtotal</Text>
+                <Text style={[s.sumVal, NUM]}>{money(totals.subtotal)}</Text>
+              </View>
+              {parsed.taxRate > 0 && (
+                <View style={s.sumRow}>
+                  <Text style={s.sumLbl}>Tax ({parsed.taxRate}%)</Text>
+                  <Text style={[s.sumVal, NUM]}>{money(totals.tax)}</Text>
+                </View>
+              )}
+              <View style={[s.sumRow, s.groupDivider, { paddingTop: 12, marginTop: 4 }]}>
+                <Text style={[s.sumLbl, { color: C.text, fontFamily: F.b }]}>Total</Text>
+                <Text style={[s.sumVal, NUM, { fontSize: 20, fontFamily: F.x }]}>{money(totals.total)}</Text>
+              </View>
+            </View>
+          </ScrollView>
+
+          <Pressable
+            disabled={!valid}
+            onPress={create}
+            style={({ pressed }) => [s.primary, { marginHorizontal: 20 }, !valid && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+          >
+            <Text style={s.primaryTxt}>{contact ? `Create invoice · ${money(totals.total)}` : 'Choose a client to continue'}</Text>
+          </Pressable>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+function InvoiceView({ invoice, insets, money, byId, business, onClose, onTogglePaid, onDelete }) {
+  const [busy, setBusy] = useState(false);
+  if (!invoice) return null;
+  const contact = byId[invoice.contactId];
+  if (!contact) return null;
+  const st = invoiceStatus(invoice);
+  const totals = invoiceTotals(invoice);
+
+  const download = () => {
+    const html = invoiceHTML({
+      business,
+      invoice,
+      contact,
+      totals,
+      issueLabel: fmtDay(invoice.issueDate),
+      dueLabel: invoice.dueDays === 0 ? 'on receipt' : fmtDay(dueDate(invoice)),
+      statusLabel: STATUS_UI[st].label.toUpperCase(),
+      money,
+    });
+    pdfActions(html, `Invoice_${invoice.number}_${safeName(contact.name)}.pdf`, setBusy);
+  };
+
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
+      <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: insets.top + 8, paddingBottom: insets.bottom + 12 }}>
+        <View style={s.topBar}>
+          <IconBtn icon="trash-2" size={18} onPress={() => onDelete(invoice)} />
+          <Text style={s.topTitle}>{invoice.number}</Text>
+          <IconBtn icon="x" onPress={onClose} />
+        </View>
+
+        <ScrollView contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 20 }}>
+          <View style={[s.balanceWrap, { paddingTop: 22 }]}>
+            <StatusPill status={st} />
+            <Text style={[s.balance, NUM, { marginTop: 10 }]} numberOfLines={1} adjustsFontSizeToFit>
+              {money(totals.total)}
+            </Text>
+            <Text style={s.balanceSubMuted}>
+              {st === 'paid'
+                ? `Paid on ${fmtDay(invoice.paidDate)}`
+                : invoice.dueDays === 0
+                ? 'Due on receipt'
+                : `${st === 'overdue' ? 'Was due' : 'Due'} ${fmtDay(dueDate(invoice))}`}
+            </Text>
+          </View>
+
+          <View style={[s.card, s.cardRow, { marginTop: 24 }]}>
+            <Avatar name={contact.name} size={38} />
+            <View style={{ flex: 1, marginLeft: 12 }}>
+              <Text style={s.rowSub}>Billed to</Text>
+              <Text style={[s.rowTitle, { marginTop: 2 }]}>{contact.name}</Text>
+            </View>
+            <View style={{ alignItems: 'flex-end' }}>
+              <Text style={s.rowSub}>Issued</Text>
+              <Text style={[s.rowTitle, { marginTop: 2, fontSize: 14 }]}>{fmtDay(invoice.issueDate)}</Text>
+            </View>
+          </View>
+
+          <View style={[s.card, { marginTop: 12 }]}>
+            {invoice.items.map((it, i) => (
+              <View key={i} style={[s.sumRow, i > 0 && s.groupDivider, { paddingVertical: 10 }]}>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.rowTitle} numberOfLines={2}>
+                    {it.desc || 'Item'}
+                  </Text>
+                  <Text style={[s.rowSub, NUM]}>
+                    {it.qty} × {money(it.price)}
+                  </Text>
+                </View>
+                <Text style={[s.sumVal, NUM]}>{money(it.qty * it.price)}</Text>
+              </View>
+            ))}
+            <View style={[s.sumRow, s.groupDivider, { paddingTop: 12 }]}>
+              <Text style={s.sumLbl}>Subtotal</Text>
+              <Text style={[s.sumVal, NUM]}>{money(totals.subtotal)}</Text>
+            </View>
+            {invoice.taxRate > 0 && (
+              <View style={s.sumRow}>
+                <Text style={s.sumLbl}>Tax ({invoice.taxRate}%)</Text>
+                <Text style={[s.sumVal, NUM]}>{money(totals.tax)}</Text>
+              </View>
+            )}
+            <View style={s.sumRow}>
+              <Text style={[s.sumLbl, { color: C.text, fontFamily: F.b }]}>Total</Text>
+              <Text style={[s.sumVal, NUM, { fontFamily: F.x, fontSize: 18 }]}>{money(totals.total)}</Text>
+            </View>
+          </View>
+
+          {!!invoice.notes && (
+            <View style={[s.card, { marginTop: 12 }]}>
+              <Text style={s.rowSub}>Notes</Text>
+              <Text style={[s.groupText, { marginTop: 4, lineHeight: 21 }]}>{invoice.notes}</Text>
+            </View>
+          )}
+        </ScrollView>
+
+        <View style={{ flexDirection: 'row', gap: 10, paddingHorizontal: 20 }}>
+          <Pressable onPress={() => onTogglePaid(invoice)} style={({ pressed }) => [s.secondary, pressed && { opacity: 0.8 }]}>
+            <Feather name={st === 'paid' ? 'rotate-ccw' : 'check-circle'} size={18} color={st === 'paid' ? C.sub : C.pos} />
+            <Text style={[s.secondaryTxt, { color: st === 'paid' ? C.sub : C.pos }]}>{st === 'paid' ? 'Mark unpaid' : 'Mark paid'}</Text>
+          </Pressable>
+          <Pressable disabled={busy} onPress={download} style={({ pressed }) => [s.primary, s.primaryRow, { flex: 1 }, (pressed || busy) && { opacity: 0.8 }]}>
+            <Feather name="download" size={18} color={C.onAccent} />
+            <Text style={s.primaryTxt}>{busy ? 'Preparing…' : 'PDF'}</Text>
+          </Pressable>
+        </View>
       </View>
     </Modal>
   );
@@ -1059,4 +1872,38 @@ const s = StyleSheet.create({
   input: { fontFamily: F.m, backgroundColor: C.bg, borderRadius: 14, paddingHorizontal: 16, paddingVertical: 15, fontSize: 15, color: C.text, marginBottom: 12 },
   preview: { backgroundColor: C.bg, borderRadius: 16, padding: 14, marginBottom: 12 },
   previewTxt: { fontFamily: F.m, color: C.sub, fontSize: 14, lineHeight: 20 },
+
+  wide: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: C.surface, borderRadius: 16, paddingVertical: 13 },
+  wideTxt: { fontFamily: F.s, color: C.text, fontSize: 14 },
+  pageHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, marginBottom: 8 },
+  chipBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.accent, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 8 },
+  chipBtnTxt: { fontFamily: F.b, color: C.onAccent, fontSize: 13 },
+  seg: { flexDirection: 'row', backgroundColor: C.surface, borderRadius: 14, padding: 4 },
+  segItem: { flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 10 },
+  segOn: { backgroundColor: C.accent },
+  segTxt: { fontFamily: F.b, color: C.sub, fontSize: 13 },
+  rangeTxt: { fontFamily: F.m, color: C.sub, fontSize: 13, textAlign: 'center', marginTop: 12 },
+  statGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 16, marginTop: 18 },
+  statCard: { flexBasis: '47%', flexGrow: 1, backgroundColor: C.surface, borderRadius: 16, padding: 14 },
+  statLabel: { fontFamily: F.m, color: C.sub, fontSize: 12.5 },
+  statValue: { fontFamily: F.x, color: C.text, fontSize: 20, marginTop: 6, letterSpacing: -0.4 },
+  primaryRow: { flexDirection: 'row', justifyContent: 'center', gap: 8 },
+  secondary: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: C.surface, borderRadius: 16, paddingHorizontal: 18 },
+  secondaryTxt: { fontFamily: F.b, fontSize: 15 },
+  alertRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 16, marginTop: 12, backgroundColor: C.negBg, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10 },
+  alertTxt: { fontFamily: F.s, color: C.neg, fontSize: 13 },
+  formLabel: { fontFamily: F.s, color: C.faint, fontSize: 12, letterSpacing: 1, marginTop: 22, marginBottom: 8, paddingHorizontal: 4 },
+  card: { backgroundColor: C.surface, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 10 },
+  cardRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 4 },
+  linkTxt: { fontFamily: F.s, color: C.accent, fontSize: 14 },
+  itemRow: { flexDirection: 'row', gap: 10, marginTop: 8 },
+  itemField: { flex: 1 },
+  itemLbl: { fontFamily: F.m, color: C.faint, fontSize: 11.5, marginBottom: 2 },
+  itemInput: { fontFamily: F.m, color: C.text, fontSize: 15, paddingVertical: 8 },
+  itemAmt: { fontFamily: F.b, color: C.text, fontSize: 15, paddingVertical: 8 },
+  addItem: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 12, borderRadius: 14, borderWidth: 1, borderColor: C.line, borderStyle: 'dashed' },
+  filters2: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  sumRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 6 },
+  sumLbl: { fontFamily: F.m, color: C.sub, fontSize: 14 },
+  sumVal: { fontFamily: F.b, color: C.text, fontSize: 15, marginLeft: 10 },
 });
