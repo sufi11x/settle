@@ -1,8 +1,8 @@
-# Settle – Credit & Udhaar Book
+# Settle – IOU & Credit Ledger
 
 A premium, private ledger for tracking who owes you and who you owe. Built for freelancers, small businesses and everyday IOUs.
 
-- Contacts with running balances (You will get / You will give)
+- Contacts with running balances (Owes you / You owe)
 - "You Gave" / "You Received" entries with notes and timestamps
 - Payment reminders via Message, WhatsApp or any app (Share), one-tap call
 - 12 currencies (USD, GBP, EUR, CAD, AUD and more)
