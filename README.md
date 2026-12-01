@@ -1,12 +1,13 @@
 # Settle – IOU & Credit Ledger
 
-A premium, private ledger for tracking who owes you and who you owe. Built for freelancers, small businesses and everyday IOUs.
+A minimalist, wallet-style ledger for tracking who owes you and who you owe. Built for freelancers, small businesses and everyday IOUs.
 
-- Contacts with running balances (Owes you / You owe)
-- "You Gave" / "You Received" entries with notes and timestamps
-- Payment reminders via Message, WhatsApp or any app (Share), one-tap call
-- 12 currencies (USD, GBP, EUR, CAD, AUD and more)
-- All data stays on the phone (no sign-up)
+- Net balance at a glance, with totals to receive and to pay
+- "Gave" / "Received" with a custom number pad, notes and timestamps
+- Activity feed grouped by day, filters (All / Owes you / You owe), search
+- Payment reminders by text message, WhatsApp or Share, plus one-tap call
+- 13 currencies (USD, GBP, EUR, CAD, AUD and more)
+- Private: all data stays on the device, no sign-up
 
 ## Get the APK
 Every push to `main` builds an installable APK with GitHub Actions. Download it from the **Releases** page.

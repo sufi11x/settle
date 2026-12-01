@@ -9,7 +9,7 @@
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#07060B"
+      "backgroundColor": "#0C0C0E"
     },
     "ios": {
       "supportsTablet": true,
@@ -19,7 +19,7 @@
       "package": "app.settle.ledger",
       "versionCode": 1,
       "adaptiveIcon": {
-        "backgroundColor": "#07060B",
+        "backgroundColor": "#AB9FF2",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -28,7 +28,7 @@
     "web": {
       "favicon": "./assets/favicon.png"
     },
-    "backgroundColor": "#07060B",
+    "backgroundColor": "#0C0C0E",
     "plugins": [
       "expo-font"
     ]
