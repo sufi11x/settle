@@ -4,6 +4,7 @@ import {
   AppState,
   Image,
   BackHandler,
+  useWindowDimensions,
   FlatList,
   KeyboardAvoidingView,
   Linking,
@@ -42,6 +43,23 @@ import {
   notifyNow,
 } from './features';
 import { useCloud } from './cloudSync';
+import { Animated, FadeIn, FadeOut, FadeInDown, EASE, PressScale, SlidingSegmented, enterRow, rowLayout, useCountUp, usePop, useLift } from './motion';
+import { SlideInRight, SlideOutRight, SlideInDown, ZoomIn } from 'react-native-reanimated';
+import { AVATAR_CATEGORIES, AVATAR_COLORS } from './avatars';
+
+// Animations are created once and reused (stable across renders).
+const ANIM = {
+  tabIn: FadeIn.duration(260).easing(EASE),
+  screenIn: SlideInRight.duration(340).easing(EASE),
+  screenOut: SlideOutRight.duration(260).easing(EASE),
+  sheetIn: SlideInDown.springify().damping(19).stiffness(170),
+  rowOut: FadeOut.duration(180),
+  zoomSoft: ZoomIn.springify().damping(14),
+  zoomBouncy: ZoomIn.springify().damping(12),
+  cardIn: FadeInDown.duration(380).easing(EASE),
+  cardOut: FadeOut.duration(200),
+  heroIn: FadeInDown.duration(420).easing(EASE),
+};
 import { countsTowardBalance } from './syncCore';
 import { StatusBar } from 'expo-status-bar';
 import { useFonts } from 'expo-font';
@@ -567,6 +585,7 @@ function Main() {
   const cloud = useCloud({ loaded, data: { contacts, entries, invoices, settings }, setters, onIncoming });
   const [authOpen, setAuthOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
+  const [avatarOpen, setAvatarOpen] = useState(false);
   const needAccount = () => (cloud.session ? true : (setAuthOpen(true), false));
 
   const shareLedger = async (contact) => {
@@ -881,38 +900,7 @@ function Main() {
 
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>
-      {open ? (
-        <ContactScreen
-          insets={insets}
-          money={moneyOf(open)}
-          contact={open}
-          balance={stats.bal[open.id] || 0}
-          entries={entries.filter((e) => e.contactId === open.id)}
-          onBack={() => setOpenId(null)}
-          onEdit={() => setContactForm({ mode: 'edit', id: open.id })}
-          onDelete={() => deleteContact(open.id)}
-          onDeleteEntry={deleteEntry}
-          onEditEntry={(e) =>
-            e.shared?.by === 'them' && e.shared.status !== 'confirmed'
-              ? reviewEntry(e)
-              : lockedReason(e)
-              ? Alert.alert('Locked', lockedReason(e))
-              : setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })
-          }
-          onFlow={(type) => setFlow({ type, contactId: open.id, fixed: true })}
-          signedIn={!!cloud.session}
-          onShare={() => shareLedger(open)}
-          onInvite={() => sendInvite(open)}
-          onStopSharing={() => stopSharing(open)}
-          onConfirmAll={() => confirmAll(open)}
-          onRemind={() => setRemind({ contactId: open.id })}
-          onStatement={() => setStatement({ contactId: open.id })}
-          onInvoice={() => setInvoiceForm({ contactId: open.id })}
-          interest={stats.interest[open.id]}
-          onInterest={() => setInterestFor(open.id)}
-        />
-      ) : (
-        <>
+      <Animated.View key={tab} entering={ANIM.tabIn} style={{ flex: 1 }}>
           <View style={{ flex: 1 }}>
             {tab === 'home' && (
               <HomeTab
@@ -921,6 +909,7 @@ function Main() {
                 stats={stats}
                 contacts={sorted}
                 profile={settings.name}
+                avatar={settings.avatar}
                 onOpen={setOpenId}
                 onFlow={(type) => setFlow({ type, contactId: null })}
                 onAddContact={() => setContactForm({ mode: 'add' })}
@@ -966,6 +955,7 @@ function Main() {
                 onBackup={backup}
                 onExportExcel={exportAll}
                 cloud={cloud}
+                onEditAvatar={() => setAvatarOpen(true)}
                 onSignIn={() => setAuthOpen(true)}
                 onJoin={() => (needAccount() ? setJoinOpen(true) : null)}
                 onRestore={restore}
@@ -974,8 +964,45 @@ function Main() {
               />
             )}
           </View>
-          <TabBar insets={insets} tab={tab} setTab={setTab} />
-        </>
+      </Animated.View>
+      <TabBar insets={insets} tab={tab} setTab={setTab} />
+      {open && (
+        <Animated.View
+          key={open.id}
+          entering={ANIM.screenIn}
+          exiting={ANIM.screenOut}
+          style={[StyleSheet.absoluteFill, s.screenLayer]}
+        >
+        <ContactScreen
+          insets={insets}
+          money={moneyOf(open)}
+          contact={open}
+          balance={stats.bal[open.id] || 0}
+          entries={entries.filter((e) => e.contactId === open.id)}
+          onBack={() => setOpenId(null)}
+          onEdit={() => setContactForm({ mode: 'edit', id: open.id })}
+          onDelete={() => deleteContact(open.id)}
+          onDeleteEntry={deleteEntry}
+          onEditEntry={(e) =>
+            e.shared?.by === 'them' && e.shared.status !== 'confirmed'
+              ? reviewEntry(e)
+              : lockedReason(e)
+              ? Alert.alert('Locked', lockedReason(e))
+              : setFlow({ type: e.type, contactId: e.contactId, fixed: true, editId: e.id })
+          }
+          onFlow={(type) => setFlow({ type, contactId: open.id, fixed: true })}
+          signedIn={!!cloud.session}
+          onShare={() => shareLedger(open)}
+          onInvite={() => sendInvite(open)}
+          onStopSharing={() => stopSharing(open)}
+          onConfirmAll={() => confirmAll(open)}
+          onRemind={() => setRemind({ contactId: open.id })}
+          onStatement={() => setStatement({ contactId: open.id })}
+          onInvoice={() => setInvoiceForm({ contactId: open.id })}
+          interest={stats.interest[open.id]}
+          onInterest={() => setInterestFor(open.id)}
+        />
+        </Animated.View>
       )}
 
       <EntryFlow
@@ -1056,6 +1083,13 @@ function Main() {
         onClose={() => setRemind(null)}
       />
       <AuthSheet visible={authOpen} cloud={cloud} onClose={() => setAuthOpen(false)} />
+      <AvatarSheet
+        visible={avatarOpen}
+        current={settings.avatar}
+        name={settings.name}
+        onClose={() => setAvatarOpen(false)}
+        onSave={(avatar) => (setSettings((st) => ({ ...st, avatar })), setAvatarOpen(false))}
+      />
       <JoinSheet
         visible={joinOpen}
         defaultName={settings.name}
@@ -1082,37 +1116,41 @@ function Avatar({ name, size = 44 }) {
   );
 }
 
+function ProfileAvatar({ avatar, name, size = 34 }) {
+  const initial = ((name || '').trim()[0] || 'S').toUpperCase();
+  return (
+    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: avatar?.bg || C.accent, alignItems: 'center', justifyContent: 'center' }}>
+      {avatar?.emoji ? (
+        <Text style={{ fontSize: size * 0.56, lineHeight: size * 0.72, textAlign: 'center' }} allowFontScaling={false}>
+          {avatar.emoji}
+        </Text>
+      ) : (
+        <Text style={{ fontFamily: F.x, color: C.onAccent, fontSize: size * 0.44 }}>{initial}</Text>
+      )}
+    </View>
+  );
+}
+
 function ActionButton({ icon, label, onPress }) {
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.action, pressed && { transform: [{ scale: 0.96 }], backgroundColor: C.surface2 }]}>
+    <PressScale onPress={onPress} scaleTo={0.92} style={({ pressed }) => [s.action, pressed && { backgroundColor: C.surface2 }]}>
       <Feather name={icon} size={22} color={C.accent} />
       <Text style={s.actionLabel}>{label}</Text>
-    </Pressable>
+    </PressScale>
   );
 }
 
 function WideButton({ icon, label, onPress, active }) {
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.wide, active && s.wideOn, pressed && { backgroundColor: C.surface2, transform: [{ scale: 0.98 }] }]}>
+    <PressScale onPress={onPress} scaleTo={0.95} style={({ pressed }) => [s.wide, active && s.wideOn, pressed && { backgroundColor: C.surface2 }]}>
       <Feather name={icon} size={17} color={C.accent} />
       <Text style={s.wideTxt}>{label}</Text>
-    </Pressable>
+    </PressScale>
   );
 }
 
 function Segmented({ options, value, onChange }) {
-  return (
-    <View style={s.seg}>
-      {options.map((o) => {
-        const on = o.key === value;
-        return (
-          <Pressable key={o.key} onPress={() => onChange(o.key)} style={[s.segItem, on && s.segOn]}>
-            <Text style={[s.segTxt, on && { color: C.onAccent }]}>{o.short || o.key}</Text>
-          </Pressable>
-        );
-      })}
-    </View>
-  );
+  return <SlidingSegmented options={options} value={value} onChange={onChange} styles={s} colors={C} />;
 }
 
 function StatusPill({ status }) {
@@ -1150,22 +1188,34 @@ function TabBar({ insets, tab, setTab }) {
   return (
     <View style={[s.tabBar, { paddingBottom: Math.max(insets.bottom, 10) }]}>
       {items.map(([key, icon]) => (
-        <Pressable key={key} onPress={() => setTab(key)} style={s.tabItem} hitSlop={6}>
-          <Feather name={icon} size={23} color={tab === key ? C.accent : C.faint} />
-          <View style={[s.tabDot, { opacity: tab === key ? 1 : 0 }]} />
-        </Pressable>
+        <TabItem key={key} icon={icon} active={tab === key} onPress={() => setTab(key)} />
       ))}
     </View>
   );
 }
 
+function TabItem({ icon, active, onPress }) {
+  const lift = useLift(active);
+  return (
+    <PressScale onPress={onPress} scaleTo={0.85} style={s.tabItem} hitSlop={6}>
+      <Animated.View style={lift.icon}>
+        <Feather name={icon} size={23} color={active ? C.accent : C.faint} />
+      </Animated.View>
+      <Animated.View style={[s.tabDot, lift.dot]} />
+    </PressScale>
+  );
+}
+
 // ───────────────────────── Home ─────────────────────────
-function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAddContact, onRemind, onSettings }) {
+function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings }) {
   const others = Object.entries(stats.byCur || {}).filter(([code, t]) => code !== APP.currency && (t.receive || t.pay));
   const [filter, setFilter] = useState('all');
   const [searching, setSearching] = useState(false);
   const [q, setQ] = useState('');
   const net = stats.receive - stats.pay;
+  const netShown = useCountUp(net);
+  const recvShown = useCountUp(stats.receive);
+  const payShown = useCountUp(stats.pay);
 
   const list = contacts.filter((c) => {
     const b = stats.bal[c.id] || 0;
@@ -1179,9 +1229,7 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
     <View>
       <View style={[s.topBar, { paddingTop: insets.top + 8 }]}>
         <Pressable onPress={onSettings} style={{ flexDirection: 'row', alignItems: 'center' }}>
-          <View style={s.profileDot}>
-            <Text style={s.profileDotTxt}>{((profile || '').trim()[0] || 'S').toUpperCase()}</Text>
-          </View>
+          <ProfileAvatar avatar={avatar} name={profile} size={34} />
           <Text style={s.profileName} numberOfLines={1}>
             {profile.trim() || 'My Ledger'}
           </Text>
@@ -1199,13 +1247,13 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
       <View style={s.balanceWrap}>
         <Text style={s.balanceLabel}>Net balance</Text>
         <Text style={[s.balance, NUM]} numberOfLines={1} adjustsFontSizeToFit>
-          {money(net, net < 0)}
+          {money(netShown, net < 0)}
         </Text>
         <View style={s.balanceRow}>
-          <Text style={[s.balanceSub, NUM, { color: stats.receive ? C.pos : C.sub }]}>{money(stats.receive, true)}</Text>
+          <Text style={[s.balanceSub, NUM, { color: stats.receive ? C.pos : C.sub }]}>{money(recvShown, true)}</Text>
           <Text style={s.balanceSubMuted}> to receive</Text>
           <Text style={s.dotSep}>  ·  </Text>
-          <Text style={[s.balanceSub, NUM, { color: stats.pay ? C.neg : C.sub }]}>{money(-stats.pay, true)}</Text>
+          <Text style={[s.balanceSub, NUM, { color: stats.pay ? C.neg : C.sub }]}>{money(-payShown, true)}</Text>
           <Text style={s.balanceSubMuted}> to pay</Text>
         </View>
         {others.length > 0 && (
@@ -1267,11 +1315,11 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
           <Text style={s.noMatch}>Nothing here.</Text>
         )
       }
-      renderItem={({ item }) => {
+      renderItem={({ item, index }) => {
         const b = stats.bal[item.id] || 0;
         const last = stats.last[item.id];
         return (
-          <Pressable onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
+          <PressScale scaleTo={0.98} entering={enterRow(index)} layout={rowLayout} onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
             <Avatar name={item.name} />
             <View style={{ flex: 1, marginLeft: 14 }}>
               <Text style={s.rowTitle} numberOfLines={1}>
@@ -1285,7 +1333,7 @@ function HomeTab({ insets, money, stats, contacts, profile, onOpen, onFlow, onAd
                 {b > 0 ? 'Owes you' : b < 0 ? 'You owe' : 'Settled'}
               </Text>
             </View>
-          </Pressable>
+          </PressScale>
         );
       }}
     />
@@ -1333,10 +1381,10 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDele
         </View>
       }
       renderSectionHeader={({ section }) => <Text style={s.sectionHead}>{section.title}</Text>}
-      renderItem={({ item }) => {
+      renderItem={({ item, index }) => {
         const c = byId[item.contactId];
         return (
-          <TxRow
+          <TxRow index={index}
             item={item}
             money={moneyOf(c)}
             title={`${item.type === 'gave' ? 'Gave to' : 'Received from'} ${c.name.split(' ')[0]}`}
@@ -1356,10 +1404,18 @@ const SHARED_UI = (e) =>
     ? { label: 'Tap to confirm', color: '#FFB86B' }
     : { label: 'Awaiting OK', color: C.accent };
 
-function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
+function TxRow({ item, money, title, sub, extra, onPress, onLongPress, index = 0 }) {
   const gave = item.type === 'gave';
   return (
-    <Pressable onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
+    <PressScale
+      scaleTo={0.98}
+      entering={enterRow(index)}
+      exiting={ANIM.rowOut}
+      layout={rowLayout}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}
+    >
       <View style={[s.txIcon, { backgroundColor: gave ? C.negBg : C.posBg }]}>
         <Feather name={gave ? 'arrow-up-right' : 'arrow-down-left'} size={20} color={gave ? C.neg : C.pos} />
       </View>
@@ -1385,26 +1441,37 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress }) {
           !!extra && <Text style={[s.rowSub, NUM]}>{extra}</Text>
         )}
       </View>
-    </Pressable>
+    </PressScale>
   );
 }
 
 // ───────────────────────── Settings ─────────────────────────
-function SettingsTab({ insets, settings, onChange, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin }) {
+function SettingsTab({ insets, settings, onChange, onEditAvatar, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin }) {
   const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
   const [curOpen, setCurOpen] = useState(false);
   return (
     <ScrollView contentContainerStyle={{ paddingBottom: 30 }} keyboardShouldPersistTaps="handled">
       <Text style={[s.pageTitle, { paddingTop: insets.top + 14 }]}>Settings</Text>
 
+      <Animated.View entering={ANIM.heroIn} style={s.profileHero}>
+        <PressScale onPress={onEditAvatar} scaleTo={0.94}>
+          <ProfileAvatar avatar={settings.avatar} name={settings.name} size={104} />
+          <View style={s.pencil}>
+            <Feather name="edit-2" size={15} color={C.onAccent} />
+          </View>
+        </PressScale>
+        <Text style={s.heroName} numberOfLines={1}>
+          {settings.name.trim() || 'Your name'}
+        </Text>
+        {!!cloud.session && <Text style={s.rowSub}>{cloud.session.user.email}</Text>}
+      </Animated.View>
+
       <Text style={s.groupLabel}>ACCOUNT & SYNC</Text>
       <View style={s.group}>
         {cloud.session ? (
           <>
             <View style={s.groupRow}>
-              <View style={[s.profileDot, { width: 30, height: 30 }]}>
-                <Text style={[s.profileDotTxt, { fontSize: 13 }]}>{cloud.session.user.email[0].toUpperCase()}</Text>
-              </View>
+              <Feather name="cloud" size={18} color={C.pos} />
               <View style={{ flex: 1, paddingVertical: 10 }}>
                 <Text style={s.groupText} numberOfLines={1}>
                   {cloud.session.user.email}
@@ -1632,6 +1699,7 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
       .reverse();
   }, [entries]);
   const lg = contact.ledger;
+  const balShown = useCountUp(balance);
   const waitingMine = entries.filter((e) => e.shared?.by === 'them' && e.shared.status === 'pending');
   const phone = digits(contact.phone);
 
@@ -1660,9 +1728,11 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
       </View>
 
       <View style={[s.balanceWrap, { paddingTop: 18 }]}>
-        <Avatar name={contact.name} size={64} />
+        <Animated.View entering={ANIM.zoomSoft}>
+          <Avatar name={contact.name} size={64} />
+        </Animated.View>
         <Text style={[s.balance, NUM, { marginTop: 16 }]} numberOfLines={1} adjustsFontSizeToFit>
-          {money(balance)}
+          {money(balShown)}
         </Text>
         {balance === 0 ? (
           <View style={[s.pill, { backgroundColor: C.surface2 }]}>
@@ -1725,6 +1795,7 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
         </View>
       )}
       {waitingMine.length > 0 && (
+        <Animated.View entering={ANIM.cardIn} exiting={ANIM.cardOut}>
         <Pressable onPress={onConfirmAll} style={({ pressed }) => [s.pendingBanner, pressed && { opacity: 0.85 }]}>
           <Feather name="inbox" size={17} color="#FFB86B" />
           <Text style={s.pendingTxt}>
@@ -1732,6 +1803,7 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
           </Text>
           <Text style={[s.linkTxt, { color: '#FFB86B' }]}>Confirm all</Text>
         </Pressable>
+        </Animated.View>
       )}
 
       <Text style={s.sectionHead}>Activity</Text>
@@ -1746,8 +1818,8 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
       contentContainerStyle={{ paddingBottom: insets.bottom + 30 }}
       ListEmptyComponent={<Text style={s.noMatch}>No transactions yet.</Text>}
       ListFooterComponent={rows.length ? <Text style={s.footHint}>Tap a transaction to edit · hold to delete</Text> : null}
-      renderItem={({ item }) => (
-        <TxRow
+      renderItem={({ item, index }) => (
+        <TxRow index={index}
           item={item}
           money={money}
           title={item.note || (item.type === 'gave' ? 'Gave' : 'Received')}
@@ -1771,6 +1843,7 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
   const [iosPicker, setIosPicker] = useState(false);
   const [photo, setPhoto] = useState(null);
   const [viewing, setViewing] = useState(false);
+  const pop = usePop(amount);
   const active = !!flow;
   useEffect(() => {
     if (!active) return;
@@ -1889,16 +1962,16 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
                   <Text style={[s.rowTitle, { marginLeft: 14, color: C.accent }]}>New contact</Text>
                 </Pressable>
               }
-              renderItem={({ item }) => {
+              renderItem={({ item, index }) => {
                 const b = stats.bal[item.id] || 0;
                 return (
-                  <Pressable onPress={() => onPick(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
+                  <PressScale scaleTo={0.98} entering={enterRow(index)} layout={rowLayout} onPress={() => onPick(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
                     <Avatar name={item.name} />
                     <Text style={[s.rowTitle, { flex: 1, marginLeft: 14 }]} numberOfLines={1}>
                       {item.name}
                     </Text>
                     <Text style={[s.rowSub, NUM, { color: b > 0 ? C.pos : b < 0 ? C.neg : C.faint }]}>{moneyOf(item)(b)}</Text>
-                  </Pressable>
+                  </PressScale>
                 );
               }}
             />
@@ -1925,10 +1998,12 @@ function EntryFlow({ flow, insets, cur, money, contacts, stats, byId, editing, o
             </View>
 
             <View style={s.amountArea}>
-              <Text style={[s.amountBig, NUM, { color: amount ? C.text : C.faint }]} numberOfLines={1} adjustsFontSizeToFit>
-                <Text style={{ color: amount ? color : C.faint }}>{cur.symbol.trim()}</Text>
-                {display}
-              </Text>
+              <Animated.View style={pop}>
+                <Text style={[s.amountBig, NUM, { color: amount ? C.text : C.faint }]} numberOfLines={1} adjustsFontSizeToFit>
+                  <Text style={{ color: amount ? color : C.faint }}>{cur.symbol.trim()}</Text>
+                  {display}
+                </Text>
+              </Animated.View>
               <TextInput
                 value={note}
                 onChangeText={setNote}
@@ -2030,6 +2105,80 @@ function ReceiptViewer({ uri, onClose }) {
         <Text style={[s.footHint, { marginTop: 16 }]}>Tap anywhere to close</Text>
       </Pressable>
     </Modal>
+  );
+}
+
+// ───────────────────────── Avatar picker ─────────────────────────
+function AvatarSheet({ visible, current, name, onClose, onSave }) {
+  const [emoji, setEmoji] = useState(null);
+  const [bg, setBg] = useState(AVATAR_COLORS[0]);
+  const [cat, setCat] = useState(AVATAR_CATEGORIES[0].key);
+  const { width } = useWindowDimensions();
+  useEffect(() => {
+    if (visible) {
+      setEmoji(current?.emoji || null);
+      setBg(current?.bg || AVATAR_COLORS[0]);
+      setCat(AVATAR_CATEGORIES[0].key);
+    }
+  }, [visible]);
+  const cols = 8;
+  const cell = Math.floor((Math.min(width, 520) - 36) / cols);
+  const list = AVATAR_CATEGORIES.find((c) => c.key === cat).emojis;
+  return (
+    <Sheet visible={visible} onClose={onClose}>
+      <View style={{ alignItems: 'center', marginBottom: 12 }}>
+        <Animated.View key={(emoji || '') + bg} entering={ANIM.zoomBouncy}>
+          <ProfileAvatar avatar={emoji ? { emoji, bg } : null} name={name} size={86} />
+        </Animated.View>
+      </View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingHorizontal: 4, paddingBottom: 12 }}>
+        {AVATAR_COLORS.map((c) => (
+          <Pressable key={c} onPress={() => setBg(c)} style={[s.swatch, { backgroundColor: c }, bg === c && s.swatchOn]}>
+            {bg === c && <Feather name="check" size={14} color={c === '#2A2A30' ? '#fff' : C.onAccent} />}
+          </Pressable>
+        ))}
+      </ScrollView>
+      <View style={s.catRow}>
+        {AVATAR_CATEGORIES.map((c) => (
+          <Pressable key={c.key} onPress={() => setCat(c.key)} style={[s.catTab, cat === c.key && s.catTabOn]} hitSlop={4}>
+            <Text style={{ fontSize: 19 }} allowFontScaling={false}>
+              {c.icon}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+      <Text style={[s.fieldLabel2, { marginTop: 10 }]}>{AVATAR_CATEGORIES.find((c) => c.key === cat).label.toUpperCase()}</Text>
+      <FlatList
+        key={cat}
+        data={list}
+        numColumns={cols}
+        keyExtractor={(e, i) => e + i}
+        style={{ height: Math.min(300, cell * 5.2) }}
+        initialNumToRender={48}
+        showsVerticalScrollIndicator={false}
+        renderItem={({ item }) => (
+          <Pressable onPress={() => setEmoji(item)} style={[s.emojiCell, { width: cell, height: cell }, emoji === item && { backgroundColor: 'rgba(171,159,242,0.22)' }]}>
+            <Text style={{ fontSize: cell * 0.6 }} allowFontScaling={false}>
+              {item}
+            </Text>
+          </Pressable>
+        )}
+      />
+      <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+        {!!current?.emoji && (
+          <Pressable onPress={() => onSave(null)} style={({ pressed }) => [s.secondary, { paddingHorizontal: 18 }, pressed && { opacity: 0.8 }]}>
+            <Text style={[s.secondaryTxt, { color: C.sub }]}>Remove</Text>
+          </Pressable>
+        )}
+        <PressScale
+          disabled={!emoji}
+          onPress={() => onSave({ emoji, bg })}
+          style={[s.primary, { flex: 1 }, !emoji && { opacity: 0.35 }]}
+        >
+          <Text style={s.primaryTxt}>{emoji ? 'Save avatar' : 'Pick an emoji'}</Text>
+        </PressScale>
+      </View>
+    </Sheet>
   );
 }
 
@@ -2502,12 +2651,12 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
           ListHeaderComponent={header}
           ListEmptyComponent={<Text style={s.noMatch}>No transactions in this period.</Text>}
           contentContainerStyle={{ paddingBottom: 16 }}
-          renderItem={({ item }) => {
+          renderItem={({ item, index }) => {
             const c = byId[item.contactId];
             const title = contact
               ? item.note || (item.type === 'gave' ? 'Gave' : 'Received')
               : `${item.type === 'gave' ? 'Gave to' : 'Received from'} ${c.name.split(' ')[0]}`;
-            return <TxRow item={item} money={money} title={title} sub={contact ? fmtShort(item.date) : item.note || fmtShort(item.date)} extra={`Bal. ${money(item.run, item.run < 0)}`} />;
+            return <TxRow index={index} item={item} money={money} title={title} sub={contact ? fmtShort(item.date) : item.note || fmtShort(item.date)} extra={`Bal. ${money(item.run, item.run < 0)}`} />;
           }}
         />
         <View style={{ flexDirection: 'row', gap: 10, marginHorizontal: 20 }}>
@@ -2615,11 +2764,11 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
           <Text style={s.noMatch}>Nothing here.</Text>
         )
       }
-      renderItem={({ item }) => {
+      renderItem={({ item, index }) => {
         const u = STATUS_UI[item.st];
         const m = moneyOf(item.c);
         return (
-          <Pressable onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
+          <PressScale scaleTo={0.98} entering={enterRow(index)} layout={rowLayout} onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
             <Avatar name={item.c.name} />
             <View style={{ flex: 1, marginLeft: 14 }}>
               <Text style={s.rowTitle} numberOfLines={1}>
@@ -2636,7 +2785,7 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
               <Text style={[s.rowAmt, NUM]}>{m(item.t)}</Text>
               <Text style={[s.rowDelta, { color: u.color }]}>{u.label}</Text>
             </View>
-          </Pressable>
+          </PressScale>
         );
       }}
     />
@@ -3108,13 +3257,13 @@ function PaymentSheet({ visible, cur, money, due, onClose, onSave }) {
 function Sheet({ visible, onClose, children }) {
   const insets = useSafeAreaInsets();
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent navigationBarTranslucent>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
         <Pressable style={s.backdrop} onPress={onClose} />
-        <View style={[s.sheet, { paddingBottom: insets.bottom + 18 }]}>
+        <Animated.View entering={ANIM.sheetIn} style={[s.sheet, { paddingBottom: insets.bottom + 18 }]}>
           <View style={s.grabber} />
           {children}
-        </View>
+        </Animated.View>
       </KeyboardAvoidingView>
     </Modal>
   );
@@ -3362,6 +3511,8 @@ const s = StyleSheet.create({
   seg: { flexDirection: 'row', backgroundColor: C.surface, borderRadius: 14, padding: 4 },
   segItem: { flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 10 },
   segOn: { backgroundColor: C.accent },
+  segPill: { position: 'absolute', left: 4, top: 4, bottom: 4, borderRadius: 10, backgroundColor: C.accent },
+  screenLayer: { backgroundColor: C.bg, shadowColor: '#000', shadowOpacity: 0.6, shadowRadius: 24, elevation: 24 },
   segTxt: { fontFamily: F.b, color: C.sub, fontSize: 13 },
   rangeTxt: { fontFamily: F.m, color: C.sub, fontSize: 13, textAlign: 'center', marginTop: 12 },
   statGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingHorizontal: 16, marginTop: 18 },
@@ -3403,6 +3554,15 @@ const s = StyleSheet.create({
   importBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 13, borderRadius: 14, backgroundColor: 'rgba(171,159,242,0.12)', marginBottom: 12 },
   lock: { flex: 1, backgroundColor: C.bg },
   logoThumb: { width: 22, height: 22, borderRadius: 6 },
+  profileHero: { alignItems: 'center', paddingTop: 6, paddingBottom: 4 },
+  pencil: { position: 'absolute', right: 0, bottom: 2, width: 32, height: 32, borderRadius: 16, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', borderWidth: 3, borderColor: C.bg },
+  heroName: { fontFamily: F.x, color: C.text, fontSize: 20, marginTop: 12, letterSpacing: -0.3 },
+  swatch: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
+  swatchOn: { borderWidth: 2, borderColor: C.text },
+  catRow: { flexDirection: 'row', justifyContent: 'space-between', backgroundColor: C.bg, borderRadius: 14, padding: 4 },
+  catTab: { flex: 1, alignItems: 'center', paddingVertical: 7, borderRadius: 10 },
+  catTabOn: { backgroundColor: C.surface2 },
+  emojiCell: { alignItems: 'center', justifyContent: 'center', borderRadius: 12 },
   shareCard: { flexDirection: 'row', alignItems: 'center', backgroundColor: C.surface, borderRadius: 18, marginHorizontal: 16, marginTop: 10, padding: 14 },
   pendingBanner: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: 'rgba(255,184,107,0.12)', borderRadius: 14, marginHorizontal: 16, marginTop: 10, paddingHorizontal: 14, paddingVertical: 12 },
   pendingTxt: { flex: 1, fontFamily: F.s, color: '#FFB86B', fontSize: 13.5 },
