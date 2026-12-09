@@ -1541,7 +1541,6 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress, index = 0
     <PressScale
       scaleTo={0.98}
       entering={enterRow(index)}
-      exiting={ANIM.rowOut}
       layout={rowLayout}
       onPress={onPress}
       onLongPress={onLongPress}
