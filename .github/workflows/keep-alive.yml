@@ -1,0 +1,33 @@
+name: Keep server awake
+
+# Supabase pauses free projects after ~7 days with too little database activity.
+# Supabase's docs say a few requests per day prevents that, so this makes two small
+# read-only database queries twice a day. It uses only the public app key and reads
+# nothing private (row-level security returns no rows to an anonymous visitor).
+
+on:
+  schedule:
+    - cron: '17 3,15 * * *' # 03:17 and 15:17 UTC every day
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/keep-alive.yml']
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      URL: https://hfohbmfjkjaehwqbdarm.supabase.co
+      KEY: sb_publishable_0qfs0HAovaDizQ5WJSVPOA_8MIjlNae
+    steps:
+      - name: Query the database
+        run: |
+          set -e
+          for table in ledgers records; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$URL/rest/v1/$table?select=id&limit=1" -H "apikey: $KEY" -H "Authorization: Bearer $KEY")
+            echo "$table -> HTTP $code"
+            if [ "$code" != "200" ]; then
+              echo "::warning::The server did not answer normally (HTTP $code). It may be paused: open the Supabase dashboard and click Resume."
+            fi
+          done
