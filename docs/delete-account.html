@@ -1,0 +1,71 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Delete your account – Settle</title><link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script></head>
+<body><div class="wrap">
+<a class="brand" href="./"><span class="logo">S</span><b>Settle</b></a>
+<h1>Delete your Settle account</h1>
+<p>Deleting your account permanently removes, right away:</p>
+<ul>
+<li>your account and email address</li>
+<li>all synced contacts, transactions, invoices, settings and receipt photos</li>
+<li>shared ledgers you created (the other person keeps the copy on their phone), and your membership in ledgers others shared with you</li>
+</ul>
+<p class="muted">Data stored only on your phone isn't affected. Remove it with Settings → Erase all data, or by uninstalling the app. You can also delete your account inside the app: Settings → Delete account.</p>
+
+<div class="card" id="step-email">
+  <b>1. Confirm it's you</b>
+  <input id="email" type="email" placeholder="Email you use in Settle" autocomplete="email">
+  <button id="send">Send code</button>
+  <div id="m1" class="msg"></div>
+</div>
+<div class="card" id="step-code" hidden>
+  <b>2. Enter the 6-digit code we emailed you</b>
+  <input id="code" class="code" inputmode="numeric" maxlength="6" placeholder="000000">
+  <button id="verify">Continue</button>
+  <div id="m2" class="msg"></div>
+</div>
+<div class="card" id="step-delete" hidden>
+  <b>3. Delete permanently</b>
+  <p class="muted" id="who"></p>
+  <button id="del" class="danger">Delete my account</button>
+  <div id="m3" class="msg"></div>
+</div>
+<footer><a href="privacy.html">Privacy policy</a></footer></div>
+<script>
+const sb = supabase.createClient('https://hfohbmfjkjaehwqbdarm.supabase.co','sb_publishable_0qfs0HAovaDizQ5WJSVPOA_8MIjlNae',{auth:{persistSession:false}});
+const $ = (id) => document.getElementById(id);
+const say = (el, text, ok) => { el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'err'); };
+let email = '';
+$('send').onclick = async () => {
+  email = $('email').value.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return say($('m1'), 'Enter a valid email address.');
+  $('send').disabled = true;
+  const { error } = await sb.auth.signInWithOtp({ email, options: { shouldCreateUser: false } });
+  $('send').disabled = false;
+  if (error) return say($('m1'), /signups not allowed|not found/i.test(error.message) ? 'No Settle account uses this email.' : error.message);
+  say($('m1'), 'Code sent. Check your inbox (and spam).', true);
+  $('step-code').hidden = false; $('code').focus();
+};
+$('verify').onclick = async () => {
+  const { data, error } = await sb.auth.verifyOtp({ email, token: $('code').value.trim(), type: 'email' });
+  if (error) return say($('m2'), 'That code is wrong or expired. Request a new one.');
+  say($('m2'), 'Verified.', true);
+  $('who').textContent = 'Signed in as ' + data.user.email;
+  $('step-delete').hidden = false;
+};
+$('del').onclick = async () => {
+  if (!confirm('Delete your Settle account and all cloud data? This cannot be undone.')) return;
+  $('del').disabled = true;
+  try {
+    const { data: u } = await sb.auth.getUser();
+    const files = await sb.storage.from('receipts').list(u.user.id, { limit: 1000 });
+    if (files.data && files.data.length) await sb.storage.from('receipts').remove(files.data.map((f) => u.user.id + '/' + f.name));
+    const { error } = await sb.rpc('delete_my_account');
+    if (error) throw error;
+    await sb.auth.signOut();
+    say($('m3'), 'Your account and all cloud data have been deleted.', true);
+  } catch (e) {
+    $('del').disabled = false;
+    say($('m3'), 'Could not delete: ' + (e.message || e));
+  }
+};
+</script></body></html>

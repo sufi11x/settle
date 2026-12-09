@@ -65,6 +65,7 @@
           "microphonePermission": false
         }
       ]
-    ]
+    ],
+    "scheme": "settle"
   }
 }

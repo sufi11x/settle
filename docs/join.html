@@ -1,0 +1,16 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Join a shared ledger – Settle</title><link rel="stylesheet" href="style.css"></head>
+<body><div class="wrap" style="text-align:center">
+<a class="brand" href="./" style="justify-content:center"><span class="logo">S</span><b>Settle</b></a>
+<h1>You're invited to a shared ledger</h1>
+<p class="muted">You'll both see the same balance, and each new entry needs the other person's OK.</p>
+<div class="card"><div class="muted">Invite code</div><div class="code" id="c">—</div></div>
+<p><a class="btn" id="open" href="#">Open in Settle</a></p>
+<p class="muted">Don't have Settle yet? Install it, sign in, then tap <b>Contact → Join a shared ledger</b> and enter the code above.</p>
+</div>
+<script>
+const code = (new URLSearchParams(location.search).get('code') || '').replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 8);
+document.getElementById('c').textContent = code || '—';
+const link = 'settle://join/' + code;
+document.getElementById('open').href = link;
+if (code && /Android|iPhone/i.test(navigator.userAgent)) setTimeout(() => { location.href = link; }, 400);
+</script></body></html>

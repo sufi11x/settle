@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
@@ -43,6 +43,7 @@ import {
   notifyNow,
 } from './features';
 import { useCloud } from './cloudSync';
+import { reportCrash } from './cloud';
 import { Animated, FadeIn, FadeOut, FadeInDown, EASE, PressScale, SlidingSegmented, enterRow, rowLayout, useCountUp, usePop, useLift } from './motion';
 import { SlideInRight, SlideOutRight, SlideInDown, ZoomIn } from 'react-native-reanimated';
 import { AVATAR_CATEGORIES, AVATAR_COLORS } from './avatars';
@@ -62,6 +63,7 @@ const ANIM = {
 };
 import { countsTowardBalance } from './syncCore';
 import { StatusBar } from 'expo-status-bar';
+import Constants from 'expo-constants';
 import { useFonts } from 'expo-font';
 import { Feather, FontAwesome } from '@expo/vector-icons';
 import {
@@ -130,6 +132,9 @@ function makeMoney(cur) {
     return `${pre}${cur.symbol}${body}`;
   };
 }
+
+const SITE = 'https://sufi11x.github.io/settle';
+const APP_VERSION = Constants.expoConfig?.version || '1.0.0';
 
 // Per-contact currency: a contact may override the app's default currency.
 const APP = { currency: 'USD' };
@@ -364,9 +369,59 @@ export default function App() {
   return (
     <SafeAreaProvider>
       <StatusBar style="light" />
-      {ready ? <Main /> : <View style={{ flex: 1, backgroundColor: C.bg }} />}
+      {ready ? (
+        <CrashGuard>
+          <Main />
+        </CrashGuard>
+      ) : (
+        <View style={{ flex: 1, backgroundColor: C.bg }} />
+      )}
     </SafeAreaProvider>
   );
+}
+
+// ───────────────────────── Crash reporting ─────────────────────────
+// Sends only technical details (message, stack, version) — never ledger data.
+function sendCrash(error, extra) {
+  reportCrash({
+    app_version: APP_VERSION,
+    platform: `${Platform.OS} ${Platform.Version}`,
+    message: String(error?.message || error).slice(0, 2000),
+    stack: String(error?.stack || '').slice(0, 8000),
+    context: extra || null,
+  });
+}
+if (typeof ErrorUtils !== 'undefined' && ErrorUtils.getGlobalHandler) {
+  const prev = ErrorUtils.getGlobalHandler();
+  ErrorUtils.setGlobalHandler((error, isFatal) => {
+    sendCrash(error, { fatal: !!isFatal });
+    prev && prev(error, isFatal);
+  });
+}
+
+class CrashGuard extends Component {
+  state = { error: null, key: 0 };
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+  componentDidCatch(error, info) {
+    sendCrash(error, { component: String(info?.componentStack || '').slice(0, 1500) });
+  }
+  render() {
+    if (!this.state.error) return <View key={this.state.key} style={{ flex: 1 }}>{this.props.children}</View>;
+    return (
+      <View style={[s.lock, { alignItems: 'center', justifyContent: 'center', padding: 30 }]}>
+        <View style={s.emptyIcon}>
+          <Feather name="alert-triangle" size={26} color={C.accent} />
+        </View>
+        <Text style={s.emptyTitle}>Something went wrong</Text>
+        <Text style={s.emptyHint}>Your data is safe on this phone. We've been sent a report so we can fix it.</Text>
+        <Pressable onPress={() => this.setState((st) => ({ error: null, key: st.key + 1 }))} style={[s.primary, { marginTop: 22, paddingHorizontal: 32 }]}>
+          <Text style={s.primaryTxt}>Try again</Text>
+        </Pressable>
+      </View>
+    );
+  }
 }
 
 function Main() {
@@ -524,7 +579,8 @@ function Main() {
       if (old?.photo && old.photo !== photo) deleteReceipt(old.photo);
       // editing my shared entry sends it back for confirmation
       const shared = old?.shared ? { ...old.shared, status: 'pending' } : undefined;
-      setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date, photo: photo || null, ...(shared ? { shared } : {}) } : e)));
+      const photoKey = old?.photo === photo ? old?.photoKey || null : null; // new photo -> upload again
+      setEntries((es) => es.map((e) => (e.id === editId ? { ...e, type, amount, note, date, photo: photo || null, photoKey, ...(shared ? { shared } : {}) } : e)));
     } else {
       const shared = lg ? { shared: { ledgerId: lg.id, by: 'me', status: 'pending' } } : {};
       setEntries((es) => [...es, { id: uid(), contactId, type, amount, note, date, photo: photo || null, ...shared }]);
@@ -586,6 +642,39 @@ function Main() {
   const [authOpen, setAuthOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+  const [onboarded, setOnboarded] = useState(null);
+  useEffect(() => {
+    AsyncStorage.getItem('settle:onboarded')
+      .then((v) => setOnboarded(!!v))
+      .catch(() => setOnboarded(true));
+  }, []);
+  const finishOnboarding = () => {
+    setOnboarded(true);
+    AsyncStorage.setItem('settle:onboarded', '1').catch(() => {});
+  };
+  useEffect(() => {
+    const handle = (url) => {
+      const m = /join\/([A-Za-z0-9]{8})/.exec(url || '') || /[?&]code=([A-Za-z0-9]{8})/.exec(url || '');
+      if (!m) return;
+      setJoinCode(m[1].toUpperCase());
+      setOpenId(null);
+      if (cloudRef.current.session) setJoinOpen(true);
+      else {
+        setAuthOpen(true);
+        Alert.alert('Sign in to join', 'Sign in first, then the invite code will be filled in for you.');
+      }
+    };
+    Linking.getInitialURL().then(handle).catch(() => {});
+    const sub = Linking.addEventListener('url', (e) => handle(e.url));
+    return () => sub.remove();
+  }, []);
+  const cloudRef = useRef(null);
+  cloudRef.current = cloud;
+  // after signing in from an invite link, continue to the join sheet
+  useEffect(() => {
+    if (cloud.session && joinCode && !joinOpen) setJoinOpen(true);
+  }, [cloud.session]);
   const needAccount = () => (cloud.session ? true : (setAuthOpen(true), false));
 
   const shareLedger = async (contact) => {
@@ -603,7 +692,7 @@ function Main() {
   const sendInvite = (contact) => {
     const me = settings.name.trim() || 'I';
     Share.share({
-      message: `${me} shared our balance with you on Settle, so we both see the same numbers.\n\n1. Install Settle and sign in\n2. Tap Contact → "Join a shared ledger"\n3. Enter this code: ${contact.ledger.code}`,
+      message: `${me} shared our balance with you on Settle, so we both see the same numbers.\n\nTap to join: ${SITE}/join.html?code=${contact.ledger.code}\n\nOr in Settle: Contact → "Join a shared ledger" → code ${contact.ledger.code}`,
     }).catch(() => {});
   };
   const stopSharing = (contact) =>
@@ -616,6 +705,29 @@ function Main() {
           text: contact.ledger.role === 'owner' ? 'Stop sharing' : 'Leave',
           style: 'destructive',
           onPress: () => cloud.stopSharing(contact).catch((e) => Alert.alert('Could not stop sharing', String(e?.message || e))),
+        },
+      ]
+    );
+  const deleteAccount = () =>
+    Alert.alert(
+      'Delete your account?',
+      'This permanently deletes your Settle account and everything stored in the cloud: synced data, receipt photos, and shared ledgers you created. It cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete account',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await cloud.deleteAccount();
+              Alert.alert('Account deleted', 'Your account and cloud data are gone. Keep the data on this phone?', [
+                { text: 'Keep it', style: 'cancel' },
+                { text: 'Erase phone data', style: 'destructive', onPress: () => (setContacts([]), dropEntries(() => true), setInvoices([])) },
+              ]);
+            } catch (e) {
+              Alert.alert('Could not delete account', String(e?.message || e));
+            }
+          },
         },
       ]
     );
@@ -958,6 +1070,7 @@ function Main() {
                 onEditAvatar={() => setAvatarOpen(true)}
                 onSignIn={() => setAuthOpen(true)}
                 onJoin={() => (needAccount() ? setJoinOpen(true) : null)}
+                onDeleteAccount={deleteAccount}
                 onRestore={restore}
                 onToggleLock={toggleLock}
                 onToggleNotify={toggleNotify}
@@ -1093,7 +1206,8 @@ function Main() {
       <JoinSheet
         visible={joinOpen}
         defaultName={settings.name}
-        onClose={() => setJoinOpen(false)}
+        initialCode={joinCode}
+        onClose={() => (setJoinOpen(false), setJoinCode(''))}
         onJoin={async (code, name) => {
           const L = await cloud.join(code, name);
           setJoinOpen(false);
@@ -1102,6 +1216,7 @@ function Main() {
         }}
       />
       {locked && settings.lock && <LockScreen insets={insets} onUnlock={() => setLocked(false)} />}
+      {onboarded === false && <Welcome insets={insets} onDone={finishOnboarding} />}
     </View>
   );
 }
@@ -1342,17 +1457,24 @@ function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFl
 
 // ───────────────────────── Activity ─────────────────────────
 function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDeleteEntry, onStatement }) {
+  const [q, setQ] = useState('');
+  const [searching, setSearching] = useState(false);
   const sections = useMemo(() => {
     const groups = {};
     const order = [];
+    const qq = q.trim().toLowerCase().replace(/[,$£€₹¥]/g, '');
     for (const e of [...entries].sort((a, b) => b.date - a.date)) {
       if (!byId[e.contactId]) continue;
+      if (qq) {
+        const hay = `${e.note || ''} ${byId[e.contactId].name} ${e.amount} ${e.amount.toFixed(2)} ${e.type === 'gave' ? 'gave' : 'received'}`.toLowerCase();
+        if (!hay.includes(qq)) continue;
+      }
       const k = dayKey(e.date);
       if (!groups[k]) (groups[k] = []), order.push(k);
       groups[k].push(e);
     }
     return order.map((k) => ({ title: k, data: groups[k] }));
-  }, [entries, byId]);
+  }, [entries, byId, q]);
 
   return (
     <SectionList
@@ -1364,11 +1486,20 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDele
         <View>
           <View style={[s.pageHead, { paddingTop: insets.top + 14 }]}>
             <Text style={[s.pageTitle, { paddingHorizontal: 0, marginBottom: 0 }]}>Activity</Text>
-            <Pressable onPress={onStatement} style={({ pressed }) => [s.chipBtn, pressed && { opacity: 0.8 }]}>
-              <Feather name="file-text" size={15} color={C.onAccent} />
-              <Text style={s.chipBtnTxt}>Statement</Text>
-            </Pressable>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <IconBtn icon={searching ? 'x' : 'search'} onPress={() => (setSearching(!searching), setQ(''))} />
+              <Pressable onPress={onStatement} style={({ pressed }) => [s.chipBtn, pressed && { opacity: 0.8 }]}>
+                <Feather name="file-text" size={15} color={C.onAccent} />
+                <Text style={s.chipBtnTxt}>Statement</Text>
+              </Pressable>
+            </View>
           </View>
+          {searching && (
+            <Animated.View entering={ANIM.cardIn} style={[s.searchBox, { marginTop: 2, marginBottom: 6 }]}>
+              <Feather name="search" size={17} color={C.faint} />
+              <TextInput value={q} onChangeText={setQ} autoFocus placeholder="Search notes, names or amounts" placeholderTextColor={C.faint} style={s.searchInput} />
+            </Animated.View>
+          )}
         </View>
       }
       ListEmptyComponent={
@@ -1376,8 +1507,8 @@ function ActivityTab({ insets, money, entries, byId, onOpen, onEditEntry, onDele
           <View style={s.emptyIcon}>
             <Feather name="activity" size={26} color={C.accent} />
           </View>
-          <Text style={s.emptyTitle}>No activity yet</Text>
-          <Text style={s.emptyHint}>Your transactions will appear here.</Text>
+          <Text style={s.emptyTitle}>{q ? 'No matches' : 'No activity yet'}</Text>
+          <Text style={s.emptyHint}>{q ? `Nothing matches “${q}”.` : 'Your transactions will appear here.'}</Text>
         </View>
       }
       renderSectionHeader={({ section }) => <Text style={s.sectionHead}>{section.title}</Text>}
@@ -1446,7 +1577,7 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress, index = 0
 }
 
 // ───────────────────────── Settings ─────────────────────────
-function SettingsTab({ insets, settings, onChange, onEditAvatar, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin }) {
+function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin }) {
   const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
   const [curOpen, setCurOpen] = useState(false);
   return (
@@ -1504,8 +1635,12 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, counts, onErase
               }
               style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
             >
-              <Feather name="log-out" size={18} color={C.neg} />
-              <Text style={[s.groupText, { color: C.neg }]}>Sign out</Text>
+              <Feather name="log-out" size={18} color={C.sub} />
+              <Text style={s.groupText}>Sign out</Text>
+            </Pressable>
+            <Pressable onPress={onDeleteAccount} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+              <Feather name="user-x" size={18} color={C.neg} />
+              <Text style={[s.groupText, { color: C.neg }]}>Delete account</Text>
             </Pressable>
           </>
         ) : (
@@ -1683,7 +1818,15 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, counts, onErase
         </Pressable>
       </View>
 
-      <Text style={s.version}>Settle · Version 1.0.0</Text>
+      <Text style={s.groupLabel}>ABOUT</Text>
+      <View style={s.group}>
+        <Pressable onPress={() => Linking.openURL(SITE + '/privacy.html')} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+          <Feather name="shield" size={18} color={C.sub} />
+          <Text style={s.groupText}>Privacy policy</Text>
+          <Feather name="external-link" size={16} color={C.faint} />
+        </Pressable>
+      </View>
+      <Text style={s.version}>Settle · Version {APP_VERSION}</Text>
     </ScrollView>
   );
 }
@@ -2108,6 +2251,69 @@ function ReceiptViewer({ uri, onClose }) {
   );
 }
 
+// ───────────────────────── Welcome ─────────────────────────
+const SLIDES = [
+  { icon: 'book-open', title: 'Every balance,\nbeautifully kept', body: 'Record what you give and receive. Settle keeps a running balance for every person, client or friend.' },
+  { icon: 'file-text', title: 'Statements, invoices\n& interest', body: 'Download PDF or Excel statements for any period, send invoices, and add interest when payments are late.' },
+  { icon: 'shield', title: 'Private\nby default', body: 'Your data stays on your phone. Sign in only if you want sync across devices or a shared ledger.' },
+];
+
+function Welcome({ insets, onDone }) {
+  const { width } = useWindowDimensions();
+  const [page, setPage] = useState(0);
+  const ref = useRef(null);
+  const last = page === SLIDES.length - 1;
+  const go = (i) => {
+    ref.current?.scrollTo({ x: i * width, animated: true });
+    setPage(i);
+  };
+  return (
+    <Modal visible animationType="fade" onRequestClose={onDone} statusBarTranslucent navigationBarTranslucent>
+      <View style={{ flex: 1, backgroundColor: C.bg, paddingTop: insets.top + 10, paddingBottom: insets.bottom + 20 }}>
+        <View style={[s.topBar, { justifyContent: 'flex-end' }]}>
+          {!last && (
+            <Pressable onPress={onDone} hitSlop={10} style={{ padding: 8 }}>
+              <Text style={[s.linkTxt, { color: C.sub }]}>Skip</Text>
+            </Pressable>
+          )}
+        </View>
+        <ScrollView
+          ref={ref}
+          horizontal
+          pagingEnabled
+          showsHorizontalScrollIndicator={false}
+          onMomentumScrollEnd={(e) => setPage(Math.round(e.nativeEvent.contentOffset.x / width))}
+          style={{ flex: 1 }}
+        >
+          {SLIDES.map((sl, i) => (
+            <View key={i} style={{ width, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 36 }}>
+              {page === i ? (
+                <Animated.View key={'i' + i + page} entering={ANIM.zoomBouncy} style={s.welcomeIcon}>
+                  <Feather name={sl.icon} size={44} color={C.onAccent} />
+                </Animated.View>
+              ) : (
+                <View style={s.welcomeIcon}>
+                  <Feather name={sl.icon} size={44} color={C.onAccent} />
+                </View>
+              )}
+              <Text style={s.welcomeTitle}>{sl.title}</Text>
+              <Text style={s.welcomeBody}>{sl.body}</Text>
+            </View>
+          ))}
+        </ScrollView>
+        <View style={s.dots}>
+          {SLIDES.map((_, i) => (
+            <Animated.View key={i} layout={rowLayout} style={[s.dot, page === i && s.dotOn]} />
+          ))}
+        </View>
+        <PressScale onPress={() => (last ? onDone() : go(page + 1))} style={[s.primary, { marginHorizontal: 24 }]}>
+          <Text style={s.primaryTxt}>{last ? 'Get started' : 'Next'}</Text>
+        </PressScale>
+      </View>
+    </Modal>
+  );
+}
+
 // ───────────────────────── Avatar picker ─────────────────────────
 function AvatarSheet({ visible, current, name, onClose, onSave }) {
   const [emoji, setEmoji] = useState(null);
@@ -2253,13 +2459,13 @@ function AuthSheet({ visible, cloud, onClose }) {
   );
 }
 
-function JoinSheet({ visible, defaultName, onClose, onJoin }) {
+function JoinSheet({ visible, defaultName, initialCode, onClose, onJoin }) {
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   useEffect(() => {
-    if (visible) setCode(''), setName(defaultName || ''), setErr('');
+    if (visible) setCode(initialCode || ''), setName(defaultName || ''), setErr('');
   }, [visible]);
   const ok = code.length === 8 && name.trim().length > 0;
   return (
@@ -3554,6 +3760,12 @@ const s = StyleSheet.create({
   importBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 13, borderRadius: 14, backgroundColor: 'rgba(171,159,242,0.12)', marginBottom: 12 },
   lock: { flex: 1, backgroundColor: C.bg },
   logoThumb: { width: 22, height: 22, borderRadius: 6 },
+  welcomeIcon: { width: 108, height: 108, borderRadius: 34, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', marginBottom: 34 },
+  welcomeTitle: { fontFamily: F.x, color: C.text, fontSize: 32, textAlign: 'center', letterSpacing: -0.8, lineHeight: 38 },
+  welcomeBody: { fontFamily: F.m, color: C.sub, fontSize: 16, textAlign: 'center', lineHeight: 24, marginTop: 14 },
+  dots: { flexDirection: 'row', justifyContent: 'center', gap: 8, marginBottom: 24 },
+  dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: C.surface2 },
+  dotOn: { width: 26, backgroundColor: C.accent },
   profileHero: { alignItems: 'center', paddingTop: 6, paddingBottom: 4 },
   pencil: { position: 'absolute', right: 0, bottom: 2, width: 32, height: 32, borderRadius: 16, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', borderWidth: 3, borderColor: C.bg },
   heroName: { fontFamily: F.x, color: C.text, fontSize: 20, marginTop: 12, letterSpacing: -0.3 },

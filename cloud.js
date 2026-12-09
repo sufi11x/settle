@@ -117,3 +117,35 @@ export async function insertLedgerEntries(rows) {
 export async function updateLedgerEntry(id, patch) {
   return check(await supabase.from('ledger_entries').update(patch).eq('id', id).select('id,status,updated_at').single());
 }
+
+// ───────── Account deletion ─────────
+export async function deleteAccount() {
+  const { data } = await supabase.auth.getUser();
+  const uidStr = data?.user?.id;
+  if (!uidStr) throw new Error('Not signed in');
+  // receipt photos first (storage files can't be removed from SQL)
+  const files = check(await supabase.storage.from('receipts').list(uidStr, { limit: 1000 }));
+  if (files?.length) check(await supabase.storage.from('receipts').remove(files.map((f) => `${uidStr}/${f.name}`)));
+  check(await supabase.rpc('delete_my_account'));
+  await supabase.auth.signOut();
+}
+
+// ───────── Crash reports (no ledger data is ever included) ─────────
+export async function reportCrash(report) {
+  try {
+    await supabase.from('crash_reports').insert(report);
+  } catch (e) {}
+}
+
+// ───────── Receipt photos in cloud storage ─────────
+export async function uploadReceipt(userId, entryId, bytes) {
+  const path = `${userId}/${entryId}.jpg`;
+  check(await supabase.storage.from('receipts').upload(path, bytes.buffer, { contentType: 'image/jpeg', upsert: true }));
+  return path;
+}
+export async function receiptUrl(path) {
+  return check(await supabase.storage.from('receipts').createSignedUrl(path, 600)).signedUrl;
+}
+export async function removeReceipts(paths) {
+  if (paths.length) check(await supabase.storage.from('receipts').remove(paths));
+}

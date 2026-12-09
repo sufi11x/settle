@@ -4,6 +4,7 @@ import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as api from './cloud';
 import { snapshot, diff, applyPulled, ledgerEntryToLocal, localToLedgerFields, sharedSig } from './syncCore';
+import { readReceiptBytes, downloadReceipt, receiptExists } from './features';
 
 const META_KEY = 'settle:syncmeta';
 const EPOCH = '1970-01-01T00:00:00Z';
@@ -183,6 +184,36 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
         }
       }
 
+      // 4b) receipt photos: upload new ones, fetch ones taken on another device, drop orphans
+      const MAX_PER_SYNC = 8;
+      let up = 0;
+      let down = 0;
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (e.shared) continue;
+        if (e.photo && !e.photoKey && up < MAX_PER_SYNC && receiptExists(e.photo)) {
+          try {
+            const key = await api.uploadReceipt(myId, e.id, await readReceiptBytes(e.photo));
+            entries[i] = { ...e, photoKey: key };
+            up++;
+          } catch (err) {}
+        } else if (e.photoKey && (!e.photo || !receiptExists(e.photo)) && down < MAX_PER_SYNC) {
+          try {
+            const uri = await downloadReceipt(await api.receiptUrl(e.photoKey), e.id);
+            entries[i] = { ...e, photo: uri };
+            down++;
+          } catch (err) {}
+        }
+      }
+      const liveKeys = new Set(entries.map((e) => e.photoKey).filter(Boolean));
+      const orphans = (meta.photoKeys || []).filter((k) => !liveKeys.has(k));
+      if (orphans.length) {
+        try {
+          await api.removeReceipts(orphans);
+        } catch (err) {}
+      }
+      meta.photoKeys = [...liveKeys];
+
       d = { ...d, contacts, entries };
       if (d.contacts !== dataRef.current.contacts || d.entries !== dataRef.current.entries || pulled.changed) commit(d);
 
@@ -246,6 +277,12 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
   const setEntryStatus = async (entry, newStatus) => {
     await api.updateLedgerEntry(entry.id, { status: newStatus });
   };
+  const deleteAccount = async () => {
+    await api.deleteAccount();
+    metaRef.current = null;
+    await AsyncStorage.multiRemove([META_KEY, 'settle:lastsync']).catch(() => {});
+    setStatus({ state: 'idle', last: null, error: null });
+  };
   const signOut = async () => {
     await api.signOut();
     metaRef.current = null;
@@ -269,6 +306,7 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
     stopSharing: wrap(stopSharing),
     setEntryStatus: wrap(setEntryStatus),
     signOut,
+    deleteAccount: wrap(deleteAccount),
     sendCode: wrap(api.sendCode),
     verifyCode: wrap(api.verifyCode),
   };

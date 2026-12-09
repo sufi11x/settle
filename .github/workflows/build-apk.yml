@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android
 
 on:
   push:
@@ -12,6 +12,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      VERSION_CODE: ${{ github.run_number }}
+      APP_VERSION: 1.0.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,29 +31,55 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Permanent upload key, stored as repository secrets (never in the code)
+      - name: Load release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SETTLE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SETTLE_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/settle-upload.keystore"
+            echo "SETTLE_KEYSTORE_PATH=$RUNNER_TEMP/settle-upload.keystore" >> "$GITHUB_ENV"
+            echo "SETTLE_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SETTLE_KEY_ALIAS=settle-upload" >> "$GITHUB_ENV"
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+            echo "Release key loaded"
+          else
+            echo "SIGNED=false" >> "$GITHUB_ENV"
+            echo "No release key secrets yet: building a test APK signed with the debug key"
+          fi
+
       - name: Generate native Android project
         run: npx expo prebuild --platform android --no-install
         env:
           CI: 1
 
-      - name: Build release APK
+      - name: Build APK (and Play bundle when signed)
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+        run: |
+          TASKS="assembleRelease"
+          if [ "$SIGNED" = "true" ]; then TASKS="assembleRelease bundleRelease"; fi
+          ./gradlew $TASKS --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
 
-      - name: Rename APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk Settle.apk
+      - name: Collect files
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk out/Settle.apk
+          if [ "$SIGNED" = "true" ]; then cp android/app/build/outputs/bundle/release/app-release.aab out/Settle-play.aab; fi
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Settle-apk
-          path: Settle.apk
+          name: Settle-android
+          path: out/*
 
       - name: Publish download page
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Settle v1.0.${{ github.run_number }}
+          tag_name: v${{ env.APP_VERSION }}
+          name: Settle v${{ env.APP_VERSION }}${{ env.SIGNED == 'true' && '' || ' (test build)' }}
           body: |
             Open this page on your Android phone, tap **Settle.apk** to download, then open it to install.
             If asked, allow "Install unknown apps" for your browser.
-          files: Settle.apk
+            ${{ env.SIGNED == 'true' && '**Settle-play.aab** is the file to upload to Google Play Console.' || '' }}
+          files: out/*

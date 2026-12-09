@@ -196,3 +196,20 @@ export async function notifyNow(title, body) {
     await Notifications.scheduleNotificationAsync({ content: { title, body }, trigger: null });
   } catch (e) {}
 }
+
+// Receipt files for cloud sync
+export async function readReceiptBytes(uri) {
+  return await new File(uri).bytes();
+}
+export async function downloadReceipt(url, entryId) {
+  const dest = new File(receiptsDir(), `c_${entryId}_${Date.now().toString(36)}.jpg`);
+  const f = await File.downloadFileAsync(url, dest);
+  return f.uri;
+}
+export function receiptExists(uri) {
+  try {
+    return new File(uri).exists;
+  } catch (e) {
+    return false;
+  }
+}
