@@ -2527,7 +2527,7 @@ function LockScreen({ insets, onUnlock }) {
       <View style={[s.lock, { paddingTop: insets.top, paddingBottom: insets.bottom + 30 }]}>
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <View style={s.lockLogo}>
-            <Text style={s.lockLogoTxt}>S</Text>
+            <Image source={require('./assets/logo-mark.png')} style={s.lockLogoImg} />
           </View>
           <Text style={s.lockTitle}>Settle is locked</Text>
           <Text style={s.emptyHint}>Unlock with your fingerprint, face or PIN</Text>
@@ -3787,7 +3787,7 @@ const s = StyleSheet.create({
   otherCurRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 12 },
   otherCur: { backgroundColor: C.surface, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 6 },
   otherCurTxt: { fontFamily: F.b, fontSize: 13 },
-  lockLogo: { width: 76, height: 76, borderRadius: 22, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center' },
-  lockLogoTxt: { fontFamily: F.x, color: C.onAccent, fontSize: 38 },
+  lockLogo: { width: 76, height: 76, borderRadius: 22, backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, alignItems: 'center', justifyContent: 'center' },
+  lockLogoImg: { width: 54, height: 54 },
   lockTitle: { fontFamily: F.x, color: C.text, fontSize: 22, marginTop: 20 },
 });
