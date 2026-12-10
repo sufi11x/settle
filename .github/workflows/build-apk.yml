@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      tester:
+        description: 'Tester build: every Pro feature unlocked (APK only, never for the Play Store)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -49,6 +54,16 @@ jobs:
             echo "No release key secrets yet: building a test APK signed with the debug key"
           fi
 
+      # Test builds have Pro switched on; store builds use real Google Play purchases
+      - name: Choose build type
+        run: |
+          if [ "$SIGNED" != "true" ] || [ "${{ inputs.tester }}" = "true" ]; then
+            echo "SETTLE_PRO_UNLOCKED=1" >> "$GITHUB_ENV"
+            echo "TESTER=true" >> "$GITHUB_ENV"
+          else
+            echo "TESTER=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Generate native Android project
         run: npx expo prebuild --platform android --no-install
         env:
@@ -58,14 +73,14 @@ jobs:
         working-directory: android
         run: |
           TASKS="assembleRelease"
-          if [ "$SIGNED" = "true" ]; then TASKS="assembleRelease bundleRelease"; fi
+          if [ "$SIGNED" = "true" ] && [ "$TESTER" != "true" ]; then TASKS="assembleRelease bundleRelease"; fi
           ./gradlew $TASKS --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
 
       - name: Collect files
         run: |
           mkdir -p out
           cp android/app/build/outputs/apk/release/app-release.apk out/Settle.apk
-          if [ "$SIGNED" = "true" ]; then cp android/app/build/outputs/bundle/release/app-release.aab out/Settle-play.aab; fi
+          if [ "$SIGNED" = "true" ] && [ "$TESTER" != "true" ]; then cp android/app/build/outputs/bundle/release/app-release.aab out/Settle-play.aab; fi
           ls -la out
 
       - uses: actions/upload-artifact@v4
@@ -77,9 +92,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.APP_VERSION }}
-          name: Settle v${{ env.APP_VERSION }}${{ env.SIGNED == 'true' && '' || ' (test build)' }}
+          name: Settle v${{ env.APP_VERSION }}${{ env.TESTER == 'true' && ' (test build, Pro unlocked)' || '' }}
+          prerelease: ${{ env.TESTER == 'true' }}
           body: |
             Open this page on your Android phone, tap **Settle.apk** to download, then open it to install.
             If asked, allow "Install unknown apps" for your browser.
-            ${{ env.SIGNED == 'true' && '**Settle-play.aab** is the file to upload to Google Play Console.' || '' }}
+            ${{ env.TESTER != 'true' && '**Settle-play.aab** is the file to upload to Google Play Console.' || 'Test build: every Pro feature is unlocked. Do not upload this to Google Play.' }}
           files: out/*

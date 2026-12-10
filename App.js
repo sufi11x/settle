@@ -41,8 +41,15 @@ import {
   pickLogo,
   shareWorkbook,
   notifyNow,
+  autoBackupDue,
+  runAutoBackup,
+  listAutoBackups,
+  readAutoBackup,
+  pickBackupFolder,
 } from './features';
 import { useCloud } from './cloudSync';
+import { usePro, PRO_FEATURES, FREE_INVOICES } from './pro';
+import { updateWidget } from './widget';
 import { reportCrash } from './cloud';
 import { Animated, FadeIn, FadeOut, FadeInDown, EASE, PressScale, SlidingSegmented, enterRow, rowLayout, useCountUp, usePop, useLift } from './motion';
 import { SlideInRight, SlideOutRight, SlideInDown, ZoomIn } from 'react-native-reanimated';
@@ -134,6 +141,7 @@ function makeMoney(cur) {
 }
 
 const SITE = 'https://sufi11x.github.io/settle';
+const SUPPORT_EMAIL = 'heelo1127@gmail.com';
 const APP_VERSION = Constants.expoConfig?.version || '1.0.0';
 
 // Per-contact currency: a contact may override the app's default currency.
@@ -430,7 +438,7 @@ function Main() {
   const [contacts, setContacts] = useState([]);
   const [entries, setEntries] = useState([]);
   const [invoices, setInvoices] = useState([]);
-  const [settings, setSettings] = useState({ currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null });
+  const [settings, setSettings] = useState({ currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null, auto: { on: true, freq: 'daily' } });
   const [locked, setLocked] = useState(false);
 
   const [tab, setTab] = useState('home');
@@ -526,6 +534,19 @@ function Main() {
     const main = byCur[settings.currency] || { receive: 0, pay: 0 };
     return { bal, last, receive: main.receive, pay: main.pay, byCur, interest };
   }, [effEntries, contacts, now, settings.currency]);
+
+  // home-screen widget summary (Android)
+  useEffect(() => {
+    if (!loaded || Platform.OS !== 'android') return;
+    const top = contacts
+      .map((c) => ({ c, b: stats.bal[c.id] || 0 }))
+      .filter((x) => Math.abs(x.b) >= 0.005)
+      .sort((x, y) => Math.abs(y.b) - Math.abs(x.b))
+      .slice(0, 4)
+      .map(({ c, b }) => ({ name: c.name, amount: moneyOf(c)(b), owesYou: b > 0 }));
+    const net = stats.receive - stats.pay;
+    updateWidget({ locked: !!settings.lock, net, netText: moneyByCode(settings.currency)(net, net < 0), receiveText: moneyByCode(settings.currency)(stats.receive), payText: moneyByCode(settings.currency)(stats.pay), top });
+  }, [loaded, stats, contacts, settings.lock, settings.currency]);
 
   const byId = useMemo(() => Object.fromEntries(contacts.map((c) => [c.id, c])), [contacts]);
   const sorted = useMemo(
@@ -638,7 +659,11 @@ function Main() {
       else notifyNow(`${first} added ${amt}`, `${x.entry.type === 'got' ? 'They gave you' : 'You gave them'} · tap to confirm in Settle`);
     }
   }, []);
-  const cloud = useCloud({ loaded, data: { contacts, entries, invoices, settings }, setters, onIncoming });
+  const pro = usePro({ onMessage: (t, b) => Alert.alert(t, b) });
+  const [proOpen, setProOpen] = useState(null); // reason key, or null
+  const needPro = (why) => (pro.active ? true : (setProOpen(why || 'general'), false));
+  // cloud sync and shared ledgers are Pro features: sync pauses when Pro isn't active
+  const cloud = useCloud({ loaded: loaded && pro.active, data: { contacts, entries, invoices, settings }, setters, onIncoming });
   const [authOpen, setAuthOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
@@ -659,6 +684,7 @@ function Main() {
       if (!m) return;
       setJoinCode(m[1].toUpperCase());
       setOpenId(null);
+      if (!proRef.current.active) return setProOpen('shared');
       if (cloudRef.current.session) setJoinOpen(true);
       else {
         setAuthOpen(true);
@@ -671,11 +697,25 @@ function Main() {
   }, []);
   const cloudRef = useRef(null);
   cloudRef.current = cloud;
+  const proRef = useRef(pro);
+  proRef.current = pro;
   // after signing in from an invite link, continue to the join sheet
   useEffect(() => {
-    if (cloud.session && joinCode && !joinOpen) setJoinOpen(true);
-  }, [cloud.session]);
-  const needAccount = () => (cloud.session ? true : (setAuthOpen(true), false));
+    if (cloud.session && joinCode && !joinOpen && pro.active) setJoinOpen(true);
+  }, [cloud.session, pro.active]);
+  const needAccount = () => (!needPro('shared') ? false : cloud.session ? true : (setAuthOpen(true), false));
+  const signIn = () => needPro('sync') && setAuthOpen(true);
+  useEffect(() => {
+    if (pro.active && proOpen) {
+      const why = proOpen;
+      setProOpen(null);
+      if (why === 'sync' && !cloud.session) setTimeout(() => setAuthOpen(true), 400);
+    }
+  }, [pro.active]);
+  const openInvoiceForm = (st) => {
+    if (invoices.length >= FREE_INVOICES && !pro.active) return setProOpen('invoices');
+    setInvoiceForm(st);
+  };
 
   const shareLedger = async (contact) => {
     if (!needAccount()) return;
@@ -781,38 +821,84 @@ function Main() {
       Alert.alert('Backup failed', String(e?.message || e));
     }
   };
+  const applyRestore = (d, then) =>
+    Alert.alert(
+      'Restore this backup?',
+      `${d.contacts.length} contacts, ${d.entries.length} transactions and ${d.invoices.length} invoices${d.exportedAt ? ` from ${fmtDay(d.exportedAt)}` : ''}.\n\nThis replaces everything currently in the app.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Restore',
+          style: 'destructive',
+          onPress: () => {
+            setContacts(d.contacts);
+            setEntries(d.entries);
+            setInvoices(d.invoices);
+            setSettings((s) => ({ ...s, ...d.settings, lock: s.lock, notify: s.notify, auto: s.auto }));
+            setOpenId(null);
+            then?.();
+            Alert.alert('Restored', 'Your data has been restored from the backup.');
+          },
+        },
+      ]
+    );
   const restore = async () => {
     try {
       const d = await pickBackup();
-      if (!d) return;
-      Alert.alert(
-        'Restore this backup?',
-        `${d.contacts.length} contacts, ${d.entries.length} transactions and ${d.invoices.length} invoices${
-          d.exportedAt ? ` from ${fmtDay(d.exportedAt)}` : ''
-        }.\n\nThis replaces everything currently in the app.`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Restore',
-            style: 'destructive',
-            onPress: () => {
-              setContacts(d.contacts);
-              setEntries(d.entries);
-              setInvoices(d.invoices);
-              setSettings((s) => ({ ...s, ...d.settings, lock: s.lock, notify: s.notify }));
-              setOpenId(null);
-              Alert.alert('Restored', 'Your data has been restored from the backup.');
-            },
-          },
-        ]
-      );
+      if (d) applyRestore(d, () => setRestoreOpen(false));
     } catch (e) {
       Alert.alert('Could not restore', String(e?.message || e));
+    }
+  };
+  const restoreAuto = async (uri) => {
+    try {
+      applyRestore(await readAutoBackup(uri), () => setRestoreOpen(false));
+    } catch (e) {
+      Alert.alert('Could not restore', String(e?.message || e));
+    }
+  };
+  const [restoreOpen, setRestoreOpen] = useState(false);
+
+  // ── automatic backups: checked when the app opens and when it goes to the background
+  const autoRef = useRef({});
+  autoRef.current = { contacts, entries, invoices, settings };
+  const autoRunning = useRef(false);
+  const maybeAutoBackup = useCallback(async (force = false) => {
+    const d = autoRef.current;
+    if (!isNative || autoRunning.current || (!d.contacts.length && !force)) return;
+    const cfg = d.settings.auto || { on: true, freq: 'daily' };
+    if (!force && !autoBackupDue(cfg, cfg.last)) return;
+    autoRunning.current = true;
+    try {
+      const r = await runAutoBackup({ contacts: d.contacts, entries: d.entries, invoices: d.invoices, settings: { ...d.settings, lock: false } }, cfg);
+      setSettings((st) => ({ ...st, auto: { ...(st.auto || { on: true, freq: 'daily' }), last: r.at, folderError: r.folderOk === false } }));
+      return r;
+    } catch (e) {
+      if (force) Alert.alert('Backup failed', String(e?.message || e));
+    } finally {
+      autoRunning.current = false;
+    }
+  }, []);
+  useEffect(() => {
+    if (!loaded) return;
+    const t = setTimeout(() => maybeAutoBackup(), 4000);
+    const sub = AppState.addEventListener('change', (st) => st === 'background' && maybeAutoBackup());
+    return () => (clearTimeout(t), sub.remove());
+  }, [loaded]);
+  const chooseBackupFolder = async () => {
+    try {
+      const f = await pickBackupFolder();
+      if (!f) return;
+      setSettings((st) => ({ ...st, auto: { ...(st.auto || { on: true, freq: 'daily' }), folderUri: f.uri, folderName: f.name, folderError: false } }));
+      setTimeout(() => maybeAutoBackup(true), 300);
+    } catch (e) {
+      Alert.alert('Folder not available', String(e?.message || e));
     }
   };
 
   // ── Excel export of everything
   const exportAll = () => {
+    if (!needPro('excel')) return;
     const name = (id) => byId[id]?.name || '';
     const sortedEntries = [...effEntries].filter((e) => byId[e.contactId]).sort((a, b) => a.date - b.date);
     excelExport(
@@ -967,7 +1053,7 @@ function Main() {
     name: settings.name.trim(),
     email: (settings.email || '').trim(),
     address: (settings.address || '').trim(),
-    logo: settings.logo || null,
+    logo: (pro.active && settings.logo) || null,
   };
 
   // recurring invoices: issue the next one in each series once its date arrives
@@ -1053,7 +1139,7 @@ function Main() {
                 money={money}
                 invoices={invoices}
                 byId={byId}
-                onNew={() => setInvoiceForm({ contactId: null })}
+                onNew={() => openInvoiceForm({ contactId: null })}
                 onOpen={setInvoiceView}
               />
             )}
@@ -1068,10 +1154,14 @@ function Main() {
                 onExportExcel={exportAll}
                 cloud={cloud}
                 onEditAvatar={() => setAvatarOpen(true)}
-                onSignIn={() => setAuthOpen(true)}
+                onSignIn={signIn}
+                pro={pro}
+                onPro={(why) => setProOpen(why || 'general')}
+                onBackupNow={() => maybeAutoBackup(true).then((r) => r && Alert.alert('Backed up', r.folderOk === false ? 'Saved on this phone, but the backup folder could not be reached. Choose it again.' : 'Your data was saved.'))}
+                onChooseFolder={chooseBackupFolder}
                 onJoin={() => (needAccount() ? setJoinOpen(true) : null)}
                 onDeleteAccount={deleteAccount}
-                onRestore={restore}
+                onRestore={() => setRestoreOpen(true)}
                 onToggleLock={toggleLock}
                 onToggleNotify={toggleNotify}
               />
@@ -1111,7 +1201,7 @@ function Main() {
           onConfirmAll={() => confirmAll(open)}
           onRemind={() => setRemind({ contactId: open.id })}
           onStatement={() => setStatement({ contactId: open.id })}
-          onInvoice={() => setInvoiceForm({ contactId: open.id })}
+          onInvoice={() => openInvoiceForm({ contactId: open.id })}
           interest={stats.interest[open.id]}
           onInterest={() => setInterestFor(open.id)}
         />
@@ -1149,6 +1239,8 @@ function Main() {
         entries={effEntries}
         byId={byId}
         business={business}
+        canExcel={pro.active}
+        onNeedPro={() => setProOpen('excel')}
         onClose={() => setStatement(null)}
       />
       <InvoiceForm
@@ -1196,6 +1288,8 @@ function Main() {
         onClose={() => setRemind(null)}
       />
       <AuthSheet visible={authOpen} cloud={cloud} onClose={() => setAuthOpen(false)} />
+      <ProSheet reason={proOpen} pro={pro} onClose={() => setProOpen(null)} />
+      <RestoreSheet visible={restoreOpen} onClose={() => setRestoreOpen(false)} onPickAuto={restoreAuto} onPickFile={restore} />
       <AvatarSheet
         visible={avatarOpen}
         current={settings.avatar}
@@ -1576,7 +1670,9 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress, index = 0
 }
 
 // ───────────────────────── Settings ─────────────────────────
-function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin }) {
+function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin, pro, onPro, onBackupNow, onChooseFolder }) {
+  const auto = settings.auto || { on: true, freq: 'daily' };
+  const setAuto = (p) => onChange({ auto: { ...auto, ...p } });
   const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
   const [curOpen, setCurOpen] = useState(false);
   return (
@@ -1596,6 +1692,35 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
         {!!cloud.session && <Text style={s.rowSub}>{cloud.session.user.email}</Text>}
       </Animated.View>
 
+      {pro.active ? (
+        <View style={[s.proCard, s.proCardOn]}>
+          <Image source={require('./assets/logo-mark.png')} style={s.proMark} />
+          <View style={{ flex: 1 }}>
+            <Text style={s.proTitle}>Settle Pro</Text>
+            <Text style={s.proSub}>{pro.test ? 'Test build · every Pro feature is on' : pro.productId === 'settle_pro_lifetime' ? 'Lifetime · thank you!' : 'Active · thank you!'}</Text>
+          </View>
+          {!pro.test && pro.productId !== 'settle_pro_lifetime' && (
+            <Pressable onPress={pro.manage} hitSlop={8}>
+              <Text style={s.linkTxt}>Manage</Text>
+            </Pressable>
+          )}
+        </View>
+      ) : (
+        <PressScale onPress={() => onPro('general')} scaleTo={0.98} style={s.proCard}>
+          <Image source={require('./assets/logo-mark.png')} style={s.proMark} />
+          <View style={{ flex: 1 }}>
+            <Text style={s.proTitle}>Upgrade to Settle Pro</Text>
+            <Text style={s.proSub}>Cloud sync, shared ledgers, unlimited invoices, Excel and your logo</Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.accent} />
+        </PressScale>
+      )}
+      {!pro.active && (
+        <Pressable onPress={pro.restore} hitSlop={6} style={{ alignSelf: 'center', paddingTop: 10 }}>
+          <Text style={[s.linkTxt, { fontSize: 13, color: C.sub }]}>Restore purchase</Text>
+        </Pressable>
+      )}
+
       <Text style={s.groupLabel}>ACCOUNT & SYNC</Text>
       <View style={s.group}>
         {cloud.session ? (
@@ -1606,8 +1731,10 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
                 <Text style={s.groupText} numberOfLines={1}>
                   {cloud.session.user.email}
                 </Text>
-                <Text style={[s.groupSub, cloud.status.state === 'error' && { color: C.neg }]} numberOfLines={2}>
-                  {cloud.status.state === 'syncing'
+                <Text style={[s.groupSub, (cloud.status.state === 'error' || !pro.active) && { color: C.neg }]} numberOfLines={2}>
+                  {!pro.active
+                    ? 'Sync paused · Settle Pro is not active'
+                    : cloud.status.state === 'syncing'
                     ? 'Syncing…'
                     : cloud.status.state === 'error'
                     ? `Sync paused: ${cloud.status.error}`
@@ -1647,7 +1774,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
             <Feather name="cloud" size={18} color={C.accent} />
             <View style={{ flex: 1, paddingVertical: 10 }}>
               <Text style={s.groupText}>Sign in to sync & share</Text>
-              <Text style={s.groupSub}>Use Settle on all your devices and share ledgers</Text>
+              <Text style={s.groupSub}>{pro.active ? 'Use Settle on all your devices and share ledgers' : 'Settle Pro · use Settle on all your devices'}</Text>
             </View>
             <Feather name="chevron-right" size={18} color={C.faint} />
           </Pressable>
@@ -1703,6 +1830,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
         <Pressable
           onPress={async () => {
             if (!isNative) return;
+            if (!pro.active) return onPro('logo');
             try {
               const logo = await pickLogo();
               if (logo) onChange({ logo });
@@ -1774,13 +1902,64 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
 
       <Text style={s.groupLabel}>BACKUP</Text>
       <View style={s.group}>
-        <Pressable onPress={onBackup} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+        <View style={s.groupRow}>
+          <Feather name="shield" size={18} color={auto.on !== false ? C.pos : C.sub} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Automatic backup</Text>
+            <Text style={[s.groupSub, auto.folderError && { color: C.neg }]} numberOfLines={2}>
+              {auto.on === false
+                ? 'Off'
+                : auto.folderError
+                ? 'Backup folder not reachable · choose it again'
+                : auto.last
+                ? `${auto.freq === 'weekly' ? 'Weekly' : 'Daily'} · last ${fmtShort(auto.last)}`
+                : `${auto.freq === 'weekly' ? 'Weekly' : 'Daily'} · first backup soon`}
+            </Text>
+          </View>
+          <Switch value={auto.on !== false} onValueChange={(v) => setAuto({ on: v })} {...sw} />
+        </View>
+        {auto.on !== false && (
+          <>
+            <Pressable
+              onPress={() => setAuto({ freq: auto.freq === 'weekly' ? 'daily' : 'weekly' })}
+              style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
+            >
+              <Feather name="clock" size={18} color={C.sub} />
+              <Text style={s.groupText}>How often</Text>
+              <Text style={s.curCode}>{auto.freq === 'weekly' ? 'Every week' : 'Every day'}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() =>
+                auto.folderUri
+                  ? Alert.alert('Backup folder', auto.folderName || 'Chosen folder', [
+                      { text: 'Choose another', onPress: onChooseFolder },
+                      { text: 'Stop using it', style: 'destructive', onPress: () => setAuto({ folderUri: null, folderName: null, folderError: false }) },
+                      { text: 'Cancel', style: 'cancel' },
+                    ])
+                  : onChooseFolder()
+              }
+              style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
+            >
+              <Feather name="folder" size={18} color={C.sub} />
+              <View style={{ flex: 1, paddingVertical: 10 }}>
+                <Text style={s.groupText}>{auto.folderUri ? 'Extra copy folder' : 'Also save to a folder'}</Text>
+                <Text style={s.groupSub} numberOfLines={1}>
+                  {auto.folderUri ? auto.folderName || 'Chosen folder' : 'Optional · e.g. Documents, or a USB / SD card'}
+                </Text>
+              </View>
+              <Feather name="chevron-right" size={18} color={C.faint} />
+            </Pressable>
+            <Pressable onPress={onBackupNow} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+              <Feather name="save" size={18} color={C.sub} />
+              <Text style={s.groupText}>Back up now</Text>
+            </Pressable>
+          </>
+        )}
+        <Pressable onPress={onBackup} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
           <Feather name="upload-cloud" size={18} color={C.accent} />
           <View style={{ flex: 1, paddingVertical: 10 }}>
-            <Text style={s.groupText}>Back up now</Text>
-            <Text style={[s.groupSub, !settings.lastBackup && counts.entries > 0 && { color: C.neg }]}>
-              {settings.lastBackup ? `Last backup ${fmtShort(settings.lastBackup)}` : counts.entries > 0 ? 'Never backed up' : 'Save a backup file to Drive, email or Files'}
-            </Text>
+            <Text style={s.groupText}>Send a backup file</Text>
+            <Text style={s.groupSub}>{settings.lastBackup ? `Last sent ${fmtShort(settings.lastBackup)}` : 'Save a copy to Drive, email or Files'}</Text>
           </View>
           <Feather name="chevron-right" size={18} color={C.faint} />
         </Pressable>
@@ -1788,12 +1967,14 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
           <Feather name="download-cloud" size={18} color={C.sub} />
           <View style={{ flex: 1, paddingVertical: 10 }}>
             <Text style={s.groupText}>Restore from backup</Text>
-            <Text style={s.groupSub}>Choose a Settle backup file</Text>
+            <Text style={s.groupSub}>An automatic backup or a backup file</Text>
           </View>
           <Feather name="chevron-right" size={18} color={C.faint} />
         </Pressable>
       </View>
-      <Text style={s.groupHint}>Your data lives only on this phone. Back up regularly and keep the file somewhere safe, like Google Drive. Receipt photos stay on the phone and aren't included in the backup file.</Text>
+      <Text style={s.groupHint}>
+        Settle keeps the last 10 automatic backups on this phone, and Android's own backup can copy them to your Google account. For extra safety, send a backup file to Drive now and then. Receipt photos aren't included.
+      </Text>
 
       <Text style={s.groupLabel}>DATA</Text>
       <View style={s.group}>
@@ -1822,6 +2003,21 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
         <Pressable onPress={() => Linking.openURL(SITE + '/privacy.html')} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
           <Feather name="shield" size={18} color={C.sub} />
           <Text style={s.groupText}>Privacy policy</Text>
+          <Feather name="external-link" size={16} color={C.faint} />
+        </Pressable>
+        <Pressable
+          onPress={() =>
+            Linking.openURL(`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(`Settle support (v${APP_VERSION})`)}`).catch(() =>
+              Alert.alert('Contact support', `Email us at ${SUPPORT_EMAIL}`)
+            )
+          }
+          style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
+        >
+          <Feather name="life-buoy" size={18} color={C.sub} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Contact support</Text>
+            <Text style={s.groupSub}>{SUPPORT_EMAIL}</Text>
+          </View>
           <Feather name="external-link" size={16} color={C.faint} />
         </Pressable>
       </View>
@@ -2699,7 +2895,7 @@ function InterestSheet({ contact, cur, money, principal, onClose, onSave }) {
 }
 
 // ───────────────────────── Statement ─────────────────────────
-function StatementScreen({ state, insets, money, interest, entries, byId, business, onClose }) {
+function StatementScreen({ state, insets, money, interest, entries, byId, business, canExcel, onNeedPro, onClose }) {
   const [period, setPeriod] = useState('3M');
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState(APP.currency);
@@ -2769,6 +2965,7 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
   };
 
   const downloadExcel = () => {
+    if (!canExcel) return onNeedPro();
     const code = contact ? codeOf(contact) : data.code;
     const rows = [
       ['Statement', scopeName],
@@ -3459,6 +3656,130 @@ function PaymentSheet({ visible, cur, money, due, onClose, onSave }) {
 }
 
 // ───────────────────────── Sheets ─────────────────────────
+const PRO_WHY = {
+  sync: 'Cloud sync is part of Settle Pro',
+  shared: 'Shared ledgers are part of Settle Pro',
+  invoices: `You've used your ${FREE_INVOICES} free invoices`,
+  excel: 'Excel export is part of Settle Pro',
+  logo: 'Your logo on invoices is part of Settle Pro',
+};
+const planName = (p) => (p.type === 'in-app' ? 'Lifetime' : p.period === 'month' ? 'Monthly' : p.period === 'year' ? 'Yearly' : p.key);
+const planEvery = (p) => (p.type === 'in-app' ? 'one-time' : p.period ? `/ ${p.period}` : '');
+
+function ProSheet({ reason, pro, onClose }) {
+  const [sel, setSel] = useState(null);
+  useEffect(() => {
+    if (reason) setSel((pro.plans.find((p) => p.period === 'year') || pro.plans[0])?.key || null);
+  }, [reason, pro.plans.length]);
+  const plan = pro.plans.find((p) => p.key === sel);
+  const cta = !plan ? 'Continue' : plan.trial ? `Start ${plan.trial} free trial` : plan.type === 'in-app' ? `Buy for ${plan.price}` : `Subscribe for ${plan.price}`;
+  return (
+    <Sheet visible={!!reason} onClose={onClose}>
+      <ScrollView style={{ maxHeight: 560 }} showsVerticalScrollIndicator={false} bounces={false}>
+        <View style={s.proHead}>
+          <View style={s.proHeadMark}>
+            <Image source={require('./assets/logo-mark.png')} style={{ width: 40, height: 40 }} />
+          </View>
+          <Text style={s.proHeadTitle}>Settle Pro</Text>
+          <Text style={s.proHeadSub}>{PRO_WHY[reason] || 'Everything Settle can do, on every phone you own'}</Text>
+        </View>
+        {PRO_FEATURES.map((f) => (
+          <View key={f.title} style={s.proFeat}>
+            <View style={s.proFeatIcon}>
+              <Feather name={f.icon} size={16} color={C.accent} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={s.groupText}>{f.title}</Text>
+              <Text style={s.groupSub}>{f.body}</Text>
+            </View>
+          </View>
+        ))}
+        {pro.active ? (
+          <Text style={[s.proNote, { color: C.pos }]}>Settle Pro is active on this phone.</Text>
+        ) : pro.storeState === 'loading' ? (
+          <Text style={s.proNote}>Loading prices from Google Play…</Text>
+        ) : !pro.plans.length ? (
+          <Text style={s.proNote}>Purchases aren't available right now. Settle needs to be installed from Google Play, and you need to be signed in to the Play Store.</Text>
+        ) : (
+          <View style={{ marginTop: 14, gap: 8 }}>
+            {pro.plans.map((p) => {
+              const on = p.key === sel;
+              return (
+                <Pressable key={p.key} onPress={() => setSel(p.key)} style={[s.planRow, on && s.planRowOn]}>
+                  <View style={[s.radio, on && s.radioOn]}>{on && <View style={s.radioDot} />}</View>
+                  <View style={{ flex: 1 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Text style={[s.groupText, { flex: 0 }]}>{planName(p)}</Text>
+                      {!!p.badge && (
+                        <View style={s.planBadge}>
+                          <Text style={s.planBadgeTxt}>{p.badge}</Text>
+                        </View>
+                      )}
+                    </View>
+                    {!!p.trial && <Text style={s.groupSub}>{p.trial} free, then {p.price}</Text>}
+                  </View>
+                  <Text style={[s.planPrice, NUM]}>{p.price}</Text>
+                  <Text style={s.planEvery}> {planEvery(p)}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+      </ScrollView>
+      {!pro.active && !!pro.plans.length && (
+        <Pressable
+          disabled={!plan || pro.busy}
+          onPress={() => pro.buy(plan)}
+          style={({ pressed }) => [s.primary, { marginTop: 16 }, (!plan || pro.busy) && { opacity: 0.4 }, pressed && { opacity: 0.85 }]}
+        >
+          <Text style={s.primaryTxt}>{pro.busy ? 'Opening Google Play…' : cta}</Text>
+        </Pressable>
+      )}
+      {!pro.active && (
+        <>
+          {plan?.type === 'subs' && <Text style={s.proFine}>Renews automatically. Cancel anytime in Google Play.</Text>}
+          <Pressable onPress={pro.restore} style={{ alignItems: 'center', paddingVertical: 10 }}>
+            <Text style={[s.linkTxt, { fontSize: 13 }]}>Restore purchase</Text>
+          </Pressable>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function RestoreSheet({ visible, onClose, onPickAuto, onPickFile }) {
+  const [list, setList] = useState([]);
+  useEffect(() => {
+    if (visible) setList(listAutoBackups());
+  }, [visible]);
+  const when = (name) => {
+    const m = /(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})/.exec(name);
+    return m ? fmtShort(new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime()) : name;
+  };
+  return (
+    <Sheet visible={visible} onClose={onClose}>
+      <Text style={s.sheetTitle}>Restore</Text>
+      {list.length ? (
+        <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
+          {list.map((b) => (
+            <Pressable key={b.uri} onPress={() => onPickAuto(b.uri)} style={({ pressed }) => [s.sheetRow, { paddingVertical: 13, gap: 12 }, pressed && { backgroundColor: C.surface2 }]}>
+              <Feather name="shield" size={18} color={C.pos} />
+              <Text style={s.groupText}>{when(b.name)}</Text>
+              <Text style={s.curCode}>{b.size ? `${Math.max(1, Math.round(b.size / 1024))} KB` : ''}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      ) : (
+        <Text style={[s.emptyHint, { textAlign: 'left', paddingHorizontal: 4, marginBottom: 8 }]}>No automatic backups on this phone yet.</Text>
+      )}
+      <Pressable onPress={onPickFile} style={({ pressed }) => [s.sheetRow, { paddingVertical: 13, gap: 12 }, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+        <Feather name="file" size={18} color={C.accent} />
+        <Text style={[s.groupText, { color: C.accent }]}>Choose a backup file…</Text>
+      </Pressable>
+    </Sheet>
+  );
+}
+
 function Sheet({ visible, onClose, children }) {
   const insets = useSafeAreaInsets();
   return (
@@ -3672,6 +3993,28 @@ const s = StyleSheet.create({
   noMatch: { fontFamily: F.m, color: C.faint, textAlign: 'center', padding: 30 },
   footHint: { fontFamily: F.m, color: C.faint, textAlign: 'center', fontSize: 12, marginTop: 10 },
 
+  proCard: { flexDirection: 'row', alignItems: 'center', gap: 14, marginHorizontal: 16, marginTop: 18, padding: 16, borderRadius: 18, backgroundColor: '#1D1830', borderWidth: 1, borderColor: '#3A3160' },
+  proCardOn: { backgroundColor: C.surface, borderColor: C.line },
+  proMark: { width: 34, height: 34 },
+  proTitle: { fontFamily: F.b, color: C.text, fontSize: 16 },
+  proSub: { fontFamily: F.m, color: C.sub, fontSize: 12.5, marginTop: 2 },
+  proHead: { alignItems: 'center', paddingTop: 4, paddingBottom: 18 },
+  proHeadMark: { width: 72, height: 72, borderRadius: 22, backgroundColor: '#000', borderWidth: 1, borderColor: C.line, alignItems: 'center', justifyContent: 'center' },
+  proHeadTitle: { fontFamily: F.x, color: C.text, fontSize: 26, marginTop: 14, letterSpacing: -0.5 },
+  proHeadSub: { fontFamily: F.m, color: C.sub, fontSize: 14, marginTop: 6, textAlign: 'center', paddingHorizontal: 20 },
+  proFeat: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8, paddingHorizontal: 4 },
+  proFeatIcon: { width: 34, height: 34, borderRadius: 11, backgroundColor: '#221D36', alignItems: 'center', justifyContent: 'center' },
+  proNote: { fontFamily: F.m, color: C.sub, fontSize: 13, marginTop: 16, paddingHorizontal: 4, lineHeight: 19 },
+  proFine: { fontFamily: F.m, color: C.faint, fontSize: 11.5, textAlign: 'center', marginTop: 10 },
+  planRow: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14, borderRadius: 16, backgroundColor: C.surface2, borderWidth: 1.5, borderColor: 'transparent' },
+  planRowOn: { borderColor: C.accent, backgroundColor: '#1D1830' },
+  planPrice: { fontFamily: F.b, color: C.text, fontSize: 15 },
+  planEvery: { fontFamily: F.m, color: C.sub, fontSize: 12 },
+  planBadge: { backgroundColor: C.pos, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  planBadgeTxt: { fontFamily: F.b, color: '#06140D', fontSize: 10.5 },
+  radio: { width: 20, height: 20, borderRadius: 10, borderWidth: 2, borderColor: C.faint, alignItems: 'center', justifyContent: 'center' },
+  radioOn: { borderColor: C.accent },
+  radioDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: C.accent },
   primary: { backgroundColor: C.accent, borderRadius: 16, paddingVertical: 16, alignItems: 'center' },
   primaryTxt: { fontFamily: F.b, color: C.onAccent, fontSize: 16 },
 

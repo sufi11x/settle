@@ -46,6 +46,90 @@ export async function pickBackup() {
   return parseBackup(text);
 }
 
+// ───────── Automatic backups ─────────
+// Saved inside the app (which Android also copies to the user's Google account
+// backup) and, if the user picked one, into a folder of their choice.
+export const AUTO_FREQ = { daily: 86400000, weekly: 7 * 86400000 };
+export const AUTO_KEEP = 10;
+const autoDir = () => {
+  const d = new Directory(Paths.document, 'backups');
+  if (!d.exists) d.create({ intermediates: true });
+  return d;
+};
+const autoName = (ts) => {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `Settle_Auto_${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.json`;
+};
+const isAuto = (f) => f instanceof File && /^Settle_Auto_.*\.json$/.test(f.name);
+
+export function autoBackupDue(cfg, last, now = Date.now()) {
+  if (!cfg || cfg.on === false) return false;
+  return !last || now - last >= (AUTO_FREQ[cfg.freq] || AUTO_FREQ.daily);
+}
+
+export async function runAutoBackup(data, cfg) {
+  const ts = Date.now();
+  const json = JSON.stringify({ format: BACKUP_FORMAT, version: 1, exportedAt: ts, auto: true, ...data });
+  const name = autoName(ts);
+  const dir = autoDir();
+  const f = new File(dir, name);
+  if (f.exists) f.delete();
+  f.create();
+  f.write(json);
+  // keep only the newest copies
+  const old = dir.list().filter(isAuto).sort((a, b) => (a.name < b.name ? 1 : -1)).slice(AUTO_KEEP);
+  old.forEach((x) => {
+    try {
+      x.delete();
+    } catch (e) {}
+  });
+  let folderOk = null;
+  if (cfg?.folderUri) {
+    try {
+      const out = new Directory(cfg.folderUri);
+      const prev = out.list().filter(isAuto).sort((a, b) => (a.name < b.name ? 1 : -1));
+      const nf = out.createFile(name, 'application/json');
+      nf.write(json);
+      prev.slice(AUTO_KEEP - 1).forEach((x) => {
+        try {
+          x.delete();
+        } catch (e) {}
+      });
+      folderOk = true;
+    } catch (e) {
+      folderOk = false;
+    }
+  }
+  return { at: ts, name, folderOk };
+}
+
+export function listAutoBackups() {
+  try {
+    return autoDir()
+      .list()
+      .filter(isAuto)
+      .sort((a, b) => (a.name < b.name ? 1 : -1))
+      .map((f) => ({ uri: f.uri, name: f.name, size: f.size || 0 }));
+  } catch (e) {
+    return [];
+  }
+}
+
+export async function readAutoBackup(uri) {
+  return parseBackup(await new File(uri).text());
+}
+
+export async function pickBackupFolder() {
+  const dir = await Directory.pickDirectoryAsync();
+  if (!dir) return null;
+  let label = 'Chosen folder';
+  try {
+    label = decodeURIComponent(dir.uri.split('/').pop() || '').replace(/^primary:/, 'Phone/').replace(/^.*:/, '') || label;
+  } catch (e) {}
+  return { uri: dir.uri, name: label };
+}
+
 // ───────── App lock (fingerprint / face / phone PIN) ─────────
 export async function canLock() {
   if (!isNative) return false;
