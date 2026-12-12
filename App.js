@@ -46,6 +46,7 @@ import {
   listAutoBackups,
   readAutoBackup,
   pickBackupFolder,
+  clearDeviceFiles,
 } from './features';
 import { useCloud } from './cloudSync';
 import { usePro, PRO_FEATURES, FREE_INVOICES } from './pro';
@@ -142,6 +143,7 @@ function makeMoney(cur) {
 
 const SITE = 'https://sufi11x.github.io/settle';
 const SUPPORT_EMAIL = 'heelo1127@gmail.com';
+const DEFAULT_SETTINGS = { currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null, auto: { on: true, freq: 'daily' } };
 const APP_VERSION = Constants.expoConfig?.version || '1.0.0';
 
 // Per-contact currency: a contact may override the app's default currency.
@@ -438,7 +440,7 @@ function Main() {
   const [contacts, setContacts] = useState([]);
   const [entries, setEntries] = useState([]);
   const [invoices, setInvoices] = useState([]);
-  const [settings, setSettings] = useState({ currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null, auto: { on: true, freq: 'daily' } });
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [locked, setLocked] = useState(false);
 
   const [tab, setTab] = useState('home');
@@ -762,7 +764,18 @@ function Main() {
               await cloud.deleteAccount();
               Alert.alert('Account deleted', 'Your account and cloud data are gone. Keep the data on this phone?', [
                 { text: 'Keep it', style: 'cancel' },
-                { text: 'Erase phone data', style: 'destructive', onPress: () => (setContacts([]), dropEntries(() => true), setInvoices([])) },
+                {
+                  text: 'Erase phone data',
+                  style: 'destructive',
+                  onPress: () => {
+                    setOpenId(null);
+                    setContacts([]);
+                    dropEntries(() => true);
+                    setInvoices([]);
+                    setSettings((s) => ({ ...DEFAULT_SETTINGS, lock: s.lock, auto: { on: s.auto?.on !== false, freq: s.auto?.freq || 'daily' } }));
+                    clearDeviceFiles();
+                  },
+                },
               ]);
             } catch (e) {
               Alert.alert('Could not delete account', String(e?.message || e));
@@ -982,6 +995,41 @@ function Main() {
         },
       },
     ]);
+  // ── sign out: save everything to the account first, then remove it all from this phone
+  const [signingOut, setSigningOut] = useState(false);
+  const doSignOut = async (force = false) => {
+    setSigningOut(true);
+    const saved = force || (await cloud.flush().catch(() => false));
+    if (!saved) {
+      setSigningOut(false);
+      return Alert.alert(
+        "Couldn't save your latest changes",
+        'Check your internet connection and try again. If you sign out anyway, changes not yet saved to your account will be lost.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Sign out anyway', style: 'destructive', onPress: () => doSignOut(true) },
+          { text: 'Try again', onPress: () => doSignOut() },
+        ]
+      );
+    }
+    try {
+      await cloud.signOut();
+    } catch (e) {}
+    setOpenId(null);
+    setContacts([]);
+    dropEntries(() => true);
+    setInvoices([]);
+    setSettings((s) => ({ ...DEFAULT_SETTINGS, lock: s.lock, auto: { on: s.auto?.on !== false, freq: s.auto?.freq || 'daily' } }));
+    await clearDeviceFiles();
+    setSigningOut(false);
+    Alert.alert('Signed out', 'Your data was removed from this phone. Sign in again to get it all back.');
+  };
+  const signOut = () =>
+    Alert.alert('Sign out?', 'Everything is saved to your account first, then removed from this phone. Sign in again to get it all back.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Sign out', style: 'destructive', onPress: () => doSignOut() },
+    ]);
+
   const eraseAll = () =>
     Alert.alert('Erase all data?', 'Every contact, transaction and invoice on this device will be deleted.', [
       { text: 'Cancel', style: 'cancel' },
@@ -1161,6 +1209,8 @@ function Main() {
                 onChooseFolder={chooseBackupFolder}
                 onJoin={() => (needAccount() ? setJoinOpen(true) : null)}
                 onDeleteAccount={deleteAccount}
+                onSignOut={signOut}
+                signingOut={signingOut}
                 onRestore={() => setRestoreOpen(true)}
                 onToggleLock={toggleLock}
                 onToggleNotify={toggleNotify}
@@ -1698,7 +1748,7 @@ function HeroName({ value, onChange }) {
   );
 }
 
-function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin, pro, onPro, onBackupNow, onChooseFolder }) {
+function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin, pro, onPro, onBackupNow, onChooseFolder, onSignOut, signingOut }) {
   const auto = settings.auto || { on: true, freq: 'daily' };
   const setAuto = (p) => onChange({ auto: { ...auto, ...p } });
   const sw = { trackColor: { true: C.accent, false: C.surface2 }, thumbColor: '#fff' };
@@ -1779,16 +1829,12 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
               <Feather name="chevron-right" size={18} color={C.faint} />
             </Pressable>
             <Pressable
-              onPress={() =>
-                Alert.alert('Sign out?', 'Your data stays on this phone. Sync stops until you sign in again.', [
-                  { text: 'Cancel', style: 'cancel' },
-                  { text: 'Sign out', style: 'destructive', onPress: cloud.signOut },
-                ])
-              }
+              onPress={onSignOut}
+              disabled={signingOut}
               style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}
             >
               <Feather name="log-out" size={18} color={C.sub} />
-              <Text style={s.groupText}>Sign out</Text>
+              <Text style={s.groupText}>{signingOut ? 'Saving and signing out…' : 'Sign out'}</Text>
             </Pressable>
             <Pressable onPress={onDeleteAccount} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
               <Feather name="user-x" size={18} color={C.neg} />

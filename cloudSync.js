@@ -23,6 +23,7 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
   const again = useRef(false);
   const sessionRef = useRef(null);
   sessionRef.current = session;
+  const lastOk = useRef(false);
 
   // load sync bookkeeping + session
   useEffect(() => {
@@ -235,9 +236,11 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
       await saveMeta();
       const now = Date.now();
       AsyncStorage.setItem('settle:lastsync', String(now)).catch(() => {});
+      lastOk.current = true;
       setStatus({ state: 'ok', last: now, error: null });
       if (incoming.length && onIncoming) onIncoming(incoming);
     } catch (e) {
+      lastOk.current = false;
       setStatus((x) => ({ ...x, state: 'error', error: api.friendly(e?.message || e) }));
     } finally {
       running.current = false;
@@ -288,7 +291,27 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
     await AsyncStorage.multiRemove([META_KEY, 'settle:lastsync']).catch(() => {});
     setStatus({ state: 'idle', last: null, error: null });
   };
+  // Push everything now and report whether the server holds all of it.
+  const flush = async () => {
+    const idle = async () => {
+      for (let i = 0; i < 80 && running.current; i++) await new Promise((r) => setTimeout(r, 250));
+    };
+    await idle();
+    lastOk.current = false;
+    await syncNow();
+    await idle();
+    const meta = metaRef.current;
+    if (!lastOk.current || !meta) return false;
+    const d = dataRef.current;
+    const { upserts, deletes } = diff(snapshot(d), meta.synced);
+    const sharedPending = d.entries.some((e) => e.shared?.by === 'me' && (!meta.shared[e.id] || meta.shared[e.id].sig !== sharedSig(e)));
+    return !upserts.length && !deletes.length && !sharedPending;
+  };
+
   const signOut = async () => {
+    // stop syncing right away, so clearing the phone afterwards can never reach the server
+    sessionRef.current = null;
+    setSession(null);
     await api.signOut();
     metaRef.current = null;
     await AsyncStorage.multiRemove([META_KEY, 'settle:lastsync']).catch(() => {});
@@ -306,6 +329,7 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
     session,
     status,
     syncNow,
+    flush,
     shareContact: wrap(shareContact),
     join: wrap(join),
     stopSharing: wrap(stopSharing),

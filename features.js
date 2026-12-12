@@ -207,6 +207,21 @@ export async function disableNotifications() {
   await Notifications.cancelAllScheduledNotificationsAsync();
 }
 
+// Remove everything personal that Settle keeps as files on this phone
+// (receipt photos, automatic backups) and any scheduled reminders. Used on sign-out.
+export async function clearDeviceFiles() {
+  if (!isNative) return;
+  for (const name of ['receipts', 'backups']) {
+    try {
+      const d = new Directory(Paths.document, name);
+      if (d.exists) d.delete();
+    } catch (e) {}
+  }
+  try {
+    await Notifications.cancelAllScheduledNotificationsAsync();
+  } catch (e) {}
+}
+
 // ───────── Receipt photos ─────────
 
 function receiptsDir() {
