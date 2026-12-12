@@ -215,7 +215,12 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
       meta.photoKeys = [...liveKeys];
 
       d = { ...d, contacts, entries };
-      if (d.contacts !== dataRef.current.contacts || d.entries !== dataRef.current.entries || pulled.changed) commit(d);
+      // only touch app state when something really changed; committing an identical copy
+      // re-triggered the change-debounced sync and looped every few seconds
+      const cur = dataRef.current;
+      const changed = pulled.changed || JSON.stringify(d.contacts) !== JSON.stringify(cur.contacts) || JSON.stringify(d.entries) !== JSON.stringify(cur.entries);
+      if (changed) commit(d);
+      else d = { ...d, contacts: cur.contacts, entries: cur.entries };
 
       // 5) push my personal changes
       const { upserts, deletes } = diff(snapshot(d), meta.synced);

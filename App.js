@@ -1670,6 +1670,34 @@ function TxRow({ item, money, title, sub, extra, onPress, onLongPress, index = 0
 }
 
 // ───────────────────────── Settings ─────────────────────────
+function HeroName({ value, onChange }) {
+  const [editing, setEditing] = useState(false);
+  const empty = !value.trim();
+  if (editing)
+    return (
+      <TextInput
+        value={value}
+        onChangeText={onChange}
+        onBlur={() => setEditing(false)}
+        onSubmitEditing={() => setEditing(false)}
+        autoFocus
+        returnKeyType="done"
+        placeholder="Your name or business"
+        placeholderTextColor={C.faint}
+        maxLength={60}
+        style={[s.heroName, s.heroNameInput]}
+      />
+    );
+  return (
+    <Pressable onPress={() => setEditing(true)} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12 }}>
+      <Text style={[s.heroName, { marginTop: 0 }, empty && { color: C.accent }]} numberOfLines={1}>
+        {empty ? 'Add your name' : value.trim()}
+      </Text>
+      <Feather name="edit-2" size={14} color={empty ? C.accent : C.faint} />
+    </Pressable>
+  );
+}
+
 function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount, counts, onErase, onBackup, onExportExcel, onRestore, onToggleLock, onToggleNotify, cloud, onSignIn, onJoin, pro, onPro, onBackupNow, onChooseFolder }) {
   const auto = settings.auto || { on: true, freq: 'daily' };
   const setAuto = (p) => onChange({ auto: { ...auto, ...p } });
@@ -1686,9 +1714,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
             <Feather name="edit-2" size={15} color={C.onAccent} />
           </View>
         </PressScale>
-        <Text style={s.heroName} numberOfLines={1}>
-          {settings.name.trim() || 'Your name'}
-        </Text>
+        <HeroName value={settings.name} onChange={(v) => onChange({ name: v })} />
         {!!cloud.session && <Text style={s.rowSub}>{cloud.session.user.email}</Text>}
       </Animated.View>
 
@@ -4111,6 +4137,7 @@ const s = StyleSheet.create({
   profileHero: { alignItems: 'center', paddingTop: 6, paddingBottom: 4 },
   pencil: { position: 'absolute', right: 0, bottom: 2, width: 32, height: 32, borderRadius: 16, backgroundColor: C.accent, alignItems: 'center', justifyContent: 'center', borderWidth: 3, borderColor: C.bg },
   heroName: { fontFamily: F.x, color: C.text, fontSize: 20, marginTop: 12, letterSpacing: -0.3 },
+  heroNameInput: { minWidth: 200, textAlign: 'center', paddingVertical: 2, borderBottomWidth: 1.5, borderBottomColor: C.accent },
   swatch: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
   swatchOn: { borderWidth: 2, borderColor: C.text },
   catRow: { flexDirection: 'row', justifyContent: 'space-between', backgroundColor: C.bg, borderRadius: 14, padding: 4 },
