@@ -12,6 +12,19 @@ const DEVICE_ONLY_SETTINGS = ['lock', 'notify', 'lastBackup'];
 
 export const keyOf = (kind, id) => `${kind}:${id}`;
 
+// same content regardless of key order (the database stores JSON with its own key order)
+const sortDeep = (v) =>
+  Array.isArray(v) ? v.map(sortDeep) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sortDeep(v[k])])) : v;
+const sameJSON = (a, b) => {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  try {
+    return JSON.stringify(sortDeep(JSON.parse(a))) === JSON.stringify(sortDeep(JSON.parse(b)));
+  } catch (e) {
+    return false;
+  }
+};
+
 export function serialize(kind, rec) {
   if (kind === 'entry') {
     const { photo, ...rest } = rec; // photos are files on this phone only
@@ -66,6 +79,16 @@ export function applyPulled(data, rows, synced) {
     // settings on a device that has never synced: the server copy wins
     const localPending = r.kind === 'settings' && !(key in synced) ? false : before[key] !== synced[key];
     if (localPending) continue; // our unsynced edit wins; it will be pushed next
+    // rows are re-pulled for a short overlap window; one we already hold is not a change
+    // (treating it as one re-saved the data, which re-triggered sync in a loop)
+    if (!r.deleted && r.data && before[key] !== undefined && before[key] === synced[key]) {
+      const incoming = r.kind === 'settings' ? serialize('settings', { ...r.data, ...Object.fromEntries(DEVICE_ONLY_SETTINGS.map((k) => [k, settings[k]])) }) : serialize(r.kind, r.data);
+      if (sameJSON(incoming, synced[key])) continue;
+    }
+    if (r.deleted && before[key] === undefined) {
+      delete next[key];
+      continue;
+    }
     if (r.kind === 'settings') {
       if (r.deleted || !r.data) continue;
       settings = { ...r.data, ...Object.fromEntries(DEVICE_ONLY_SETTINGS.map((k) => [k, settings[k]])) };
