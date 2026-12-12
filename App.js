@@ -58,16 +58,17 @@ import { AVATAR_CATEGORIES, AVATAR_COLORS } from './avatars';
 
 // Animations are created once and reused (stable across renders).
 const ANIM = {
-  tabIn: FadeIn.duration(260).easing(EASE),
-  screenIn: SlideInRight.duration(340).easing(EASE),
-  screenOut: SlideOutRight.duration(260).easing(EASE),
-  sheetIn: SlideInDown.springify().damping(19).stiffness(170),
-  rowOut: FadeOut.duration(180),
-  zoomSoft: ZoomIn.springify().damping(14),
-  zoomBouncy: ZoomIn.springify().damping(12),
-  cardIn: FadeInDown.duration(380).easing(EASE),
-  cardOut: FadeOut.duration(200),
-  heroIn: FadeInDown.duration(420).easing(EASE),
+  tabIn: FadeIn.duration(200).easing(EASE),
+  screenIn: SlideInRight.duration(300).easing(EASE),
+  screenOut: SlideOutRight.duration(240).easing(EASE),
+  sheetIn: SlideInDown.duration(300).easing(EASE),
+  rowOut: FadeOut.duration(160),
+  // gentle: start at 94% and fade up, no overshoot
+  zoomSoft: ZoomIn.duration(240).easing(EASE).withInitialValues({ transform: [{ scale: 0.94 }] }),
+  zoomBouncy: ZoomIn.duration(260).easing(EASE).withInitialValues({ transform: [{ scale: 0.92 }] }),
+  cardIn: FadeInDown.duration(300).easing(EASE).withInitialValues({ transform: [{ translateY: 8 }] }),
+  cardOut: FadeOut.duration(180),
+  heroIn: FadeInDown.duration(320).easing(EASE).withInitialValues({ transform: [{ translateY: 8 }] }),
 };
 import { countsTowardBalance } from './syncCore';
 import { StatusBar } from 'expo-status-bar';
@@ -707,6 +708,37 @@ function Main() {
   }, [cloud.session, pro.active]);
   const needAccount = () => (!needPro('shared') ? false : cloud.session ? true : (setAuthOpen(true), false));
   const signIn = () => needPro('sync') && setAuthOpen(true);
+
+  // ── gentle Pro promotion on Home. Rules: free + not signed in, 5+ contacts, app used
+  // for 3+ days, at most once every 30 days after a dismiss, and never after 3 dismisses.
+  const [promoState, setPromoState] = useState(null);
+  useEffect(() => {
+    AsyncStorage.getItem('settle:promo')
+      .then((v) => {
+        const st = JSON.parse(v || 'null') || {};
+        if (!st.firstSeen) {
+          st.firstSeen = Date.now();
+          AsyncStorage.setItem('settle:promo', JSON.stringify(st)).catch(() => {});
+        }
+        setPromoState(st);
+      })
+      .catch(() => setPromoState({ firstSeen: Date.now() }));
+  }, []);
+  const DAY = 86400000;
+  const showPromo =
+    !!promoState &&
+    loaded &&
+    !pro.active &&
+    !cloud.session &&
+    contacts.length >= 5 &&
+    Date.now() - (promoState.firstSeen || Date.now()) >= 3 * DAY &&
+    (promoState.dismissals || 0) < 3 &&
+    Date.now() - (promoState.lastDismiss || 0) >= 30 * DAY;
+  const dismissPromo = () => {
+    const st = { ...promoState, dismissals: (promoState.dismissals || 0) + 1, lastDismiss: Date.now() };
+    setPromoState(st);
+    AsyncStorage.setItem('settle:promo', JSON.stringify(st)).catch(() => {});
+  };
   useEffect(() => {
     if (pro.active && proOpen) {
       const why = proOpen;
@@ -1161,6 +1193,7 @@ function Main() {
                 onAddContact={() => setContactForm({ mode: 'add' })}
                 onRemind={() => setRemind({ contactId: null })}
                 onSettings={() => setTab('settings')}
+                promo={showPromo ? { onOpen: () => setProOpen('backup'), onDismiss: dismissPromo } : null}
               />
             )}
             {tab === 'activity' && (
@@ -1189,6 +1222,8 @@ function Main() {
                 byId={byId}
                 onNew={() => openInvoiceForm({ contactId: null })}
                 onOpen={setInvoiceView}
+                freeLeft={!pro.active && invoices.length > 0 ? Math.max(0, FREE_INVOICES - invoices.length) : null}
+                onPro={() => setProOpen('invoices')}
               />
             )}
             {tab === 'settings' && (
@@ -1466,7 +1501,7 @@ function TabItem({ icon, active, onPress }) {
 }
 
 // ───────────────────────── Home ─────────────────────────
-function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings }) {
+function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings, promo }) {
   const others = Object.entries(stats.byCur || {}).filter(([code, t]) => code !== APP.currency && (t.receive || t.pay));
   const [filter, setFilter] = useState('all');
   const [searching, setSearching] = useState(false);
@@ -1536,6 +1571,22 @@ function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFl
         <ActionButton icon="bell" label="Remind" onPress={onRemind} />
         <ActionButton icon="user-plus" label="Contact" onPress={onAddContact} />
       </View>
+
+      {!!promo && (
+        <View style={s.promo}>
+          <View style={s.promoIcon}>
+            <Feather name="cloud" size={18} color={C.accent} />
+          </View>
+          <Pressable onPress={promo.onOpen} style={{ flex: 1 }}>
+            <Text style={s.promoTitle}>Keep your ledger safe</Text>
+            <Text style={s.promoBody}>Back it up to the cloud and use it on every phone with Settle Pro.</Text>
+            <Text style={s.promoLink}>See Settle Pro</Text>
+          </Pressable>
+          <Pressable onPress={promo.onDismiss} hitSlop={10} style={{ padding: 2 }}>
+            <Feather name="x" size={18} color={C.faint} />
+          </Pressable>
+        </View>
+      )}
 
       <View style={s.filters}>
         {[
@@ -1826,6 +1877,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
             <Pressable onPress={onJoin} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
               <Feather name="user-check" size={18} color={C.sub} />
               <Text style={s.groupText}>Join a shared ledger</Text>
+              {!pro.active && <Text style={s.proTag}>PRO</Text>}
               <Feather name="chevron-right" size={18} color={C.faint} />
             </Pressable>
             <Pressable
@@ -1915,7 +1967,10 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
         >
           {settings.logo ? <Image source={{ uri: settings.logo }} style={s.logoThumb} /> : <Feather name="image" size={18} color={C.sub} />}
           <View style={{ flex: 1, paddingVertical: 10 }}>
-            <Text style={s.groupText}>{settings.logo ? 'Business logo' : 'Add business logo'}</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Text style={s.groupTextInline}>{settings.logo ? 'Business logo' : 'Add business logo'}</Text>
+              {!pro.active && <Text style={s.proTag}>PRO</Text>}
+            </View>
             <Text style={s.groupSub}>{settings.logo ? 'Shown on invoices & statements · hold to remove' : 'Shown on invoices and statements'}</Text>
           </View>
           <Feather name="chevron-right" size={18} color={C.faint} />
@@ -2059,7 +2114,10 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
         <Pressable onPress={onExportExcel} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
           <Feather name="grid" size={18} color={C.pos} />
           <View style={{ flex: 1, paddingVertical: 10 }}>
-            <Text style={s.groupText}>Export to Excel</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Text style={s.groupTextInline}>Export to Excel</Text>
+              {!pro.active && <Text style={s.proTag}>PRO</Text>}
+            </View>
             <Text style={s.groupSub}>Transactions, contacts and invoices in one .xlsx</Text>
           </View>
           <Feather name="chevron-right" size={18} color={C.faint} />
@@ -3160,7 +3218,7 @@ function StatCard({ label, value, color, highlight, wide }) {
 }
 
 // ───────────────────────── Invoices ─────────────────────────
-function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
+function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen, freeLeft, onPro }) {
   const [filter, setFilter] = useState('all');
   const rows = invoices
     .filter((i) => byId[i.contactId])
@@ -3192,6 +3250,14 @@ function InvoicesTab({ insets, money, invoices, byId, onNew, onOpen }) {
               <Text style={s.chipBtnTxt}>New</Text>
             </Pressable>
           </View>
+          {freeLeft !== null && (
+            <Pressable onPress={onPro} style={s.freeLine}>
+              <Text style={s.freeLineTxt}>
+                {freeLeft > 0 ? `${freeLeft} of ${FREE_INVOICES} free invoices left` : `You've used your ${FREE_INVOICES} free invoices`}
+              </Text>
+              <Text style={[s.freeLineTxt, { color: C.accent }]}>Unlimited with Pro</Text>
+            </Pressable>
+          )}
           <View style={s.statGrid}>
             <StatCard label="Outstanding" value={money(main.out)} highlight />
             <StatCard label="Collected" value={money(main.paid)} color={C.pos} />
@@ -3734,6 +3800,7 @@ const PRO_WHY = {
   invoices: `You've used your ${FREE_INVOICES} free invoices`,
   excel: 'Excel export is part of Settle Pro',
   logo: 'Your logo on invoices is part of Settle Pro',
+  backup: 'Back up your ledger and use it on every phone',
 };
 const planName = (p) => (p.type === 'in-app' ? 'Lifetime' : p.period === 'month' ? 'Monthly' : p.period === 'year' ? 'Yearly' : p.key);
 const planEvery = (p) => (p.type === 'in-app' ? 'one-time' : p.period ? `/ ${p.period}` : '');
@@ -3781,7 +3848,7 @@ function ProSheet({ reason, pro, onClose }) {
                   <View style={[s.radio, on && s.radioOn]}>{on && <View style={s.radioDot} />}</View>
                   <View style={{ flex: 1 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <Text style={[s.groupText, { flex: 0 }]}>{planName(p)}</Text>
+                      <Text style={s.groupTextInline}>{planName(p)}</Text>
                       {!!p.badge && (
                         <View style={s.planBadge}>
                           <Text style={s.planBadgeTxt}>{p.badge}</Text>
@@ -4065,6 +4132,14 @@ const s = StyleSheet.create({
   noMatch: { fontFamily: F.m, color: C.faint, textAlign: 'center', padding: 30 },
   footHint: { fontFamily: F.m, color: C.faint, textAlign: 'center', fontSize: 12, marginTop: 10 },
 
+  promo: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginHorizontal: 16, marginTop: 16, padding: 14, borderRadius: 16, backgroundColor: '#17141F', borderWidth: 1, borderColor: '#2C2545' },
+  promoIcon: { width: 34, height: 34, borderRadius: 11, backgroundColor: '#221D36', alignItems: 'center', justifyContent: 'center' },
+  promoTitle: { fontFamily: F.b, color: C.text, fontSize: 14.5 },
+  promoBody: { fontFamily: F.m, color: C.sub, fontSize: 12.5, marginTop: 2, lineHeight: 17 },
+  promoLink: { fontFamily: F.b, color: C.accent, fontSize: 12.5, marginTop: 8 },
+  proTag: { fontFamily: F.b, fontSize: 9.5, letterSpacing: 0.6, color: C.accent, borderWidth: 1, borderColor: '#3A3160', borderRadius: 5, paddingHorizontal: 5, paddingVertical: 1, overflow: 'hidden' },
+  freeLine: { flexDirection: 'row', justifyContent: 'space-between', marginHorizontal: 20, marginBottom: 4, paddingVertical: 6 },
+  freeLineTxt: { fontFamily: F.m, color: C.sub, fontSize: 12.5 },
   proCard: { flexDirection: 'row', alignItems: 'center', gap: 14, marginHorizontal: 16, marginTop: 18, padding: 16, borderRadius: 18, backgroundColor: '#1D1830', borderWidth: 1, borderColor: '#3A3160' },
   proCardOn: { backgroundColor: C.surface, borderColor: C.line },
   proMark: { width: 34, height: 34 },
@@ -4100,6 +4175,7 @@ const s = StyleSheet.create({
   groupRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, minHeight: 52, gap: 12 },
   groupDivider: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: C.line },
   groupText: { flex: 1, fontFamily: F.m, color: C.text, fontSize: 15 },
+  groupTextInline: { fontFamily: F.m, color: C.text, fontSize: 15 },
   groupInput: { flex: 1, fontFamily: F.m, color: C.text, fontSize: 15, paddingVertical: 14 },
   curSym: { width: 36, fontFamily: F.b, color: C.sub, fontSize: 15 },
   curCode: { fontFamily: F.s, color: C.faint, fontSize: 12 },
