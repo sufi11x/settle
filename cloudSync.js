@@ -257,14 +257,27 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
   }, [session?.user?.id, loaded]);
   useEffect(() => {
     if (!session || !loaded) return;
-    const t = setTimeout(syncNow, 2500);
+    // short wait so a burst of edits goes up together, but the other phone sees it quickly
+    const t = setTimeout(syncNow, 800);
     return () => clearTimeout(t);
   }, [data.contacts, data.entries, data.invoices, data.settings]);
+  const syncRef = useRef(syncNow);
+  syncRef.current = syncNow;
+  // instant: the server tells us when the other person changes a shared ledger
   useEffect(() => {
-    const sub = AppState.addEventListener('change', (s) => s === 'active' && syncNow());
-    const iv = setInterval(() => AppState.currentState === 'active' && syncNow(), 60000);
+    if (!session || !loaded) return;
+    let t = null;
+    const stop = api.watchShared(() => {
+      clearTimeout(t);
+      t = setTimeout(() => syncRef.current(), 250);
+    });
+    return () => (clearTimeout(t), stop());
+  }, [session?.user?.id, loaded]);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (s) => s === 'active' && syncRef.current());
+    const iv = setInterval(() => AppState.currentState === 'active' && syncRef.current(), 30000); // safety net if live updates drop
     return () => (sub.remove(), clearInterval(iv));
-  }, [syncNow]);
+  }, []);
 
   // actions that must hit the server immediately
   const shareContact = async (contact, ownerName, currency) => {

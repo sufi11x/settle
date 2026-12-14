@@ -149,3 +149,16 @@ export async function receiptUrl(path) {
 export async function removeReceipts(paths) {
   if (paths.length) check(await supabase.storage.from('receipts').remove(paths));
 }
+
+// Live updates for shared ledgers: the server pushes a signal the moment the other
+// person adds, confirms or edits an entry. Row-level security limits it to my ledgers.
+export function watchShared(onChange) {
+  const ch = supabase
+    .channel(`shared-${Math.random().toString(36).slice(2)}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'ledger_entries' }, () => onChange())
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'ledgers' }, () => onChange())
+    .subscribe();
+  return () => {
+    supabase.removeChannel(ch);
+  };
+}

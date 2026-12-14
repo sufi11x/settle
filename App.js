@@ -837,9 +837,22 @@ function Main() {
       ]
     );
   };
+  // shared entries the other person added that are waiting for my confirmation, per contact
+  const pendingBy = useMemo(() => {
+    const m = {};
+    for (const e of entries) if (e.shared?.by === 'them' && e.shared.status === 'pending') (m[e.contactId] = m[e.contactId] || []).push(e);
+    return m;
+  }, [entries]);
   const confirmAll = (contact) => {
     const list = entries.filter((e) => e.contactId === contact.id && e.shared?.by === 'them' && e.shared.status === 'pending');
-    Alert.alert(`Confirm ${list.length} entr${list.length === 1 ? 'y' : 'ies'}?`, 'They will be added to your shared balance.', [
+    if (!list.length) return;
+    if (list.length === 1) return reviewEntry(list[0]);
+    const first = contact.name.split(' ')[0];
+    const lines = list
+      .slice(0, 6)
+      .map((e) => `• ${e.type === 'got' ? `${first} gave you` : `You gave ${first}`} ${moneyOf(contact)(e.amount)}${e.note ? ` · ${e.note}` : ''}`)
+      .join('\n');
+    Alert.alert(`Confirm ${list.length} entries from ${first}?`, `${lines}${list.length > 6 ? `\n…and ${list.length - 6} more` : ''}\n\nThey will be added to your shared balance.`, [
       { text: 'Cancel', style: 'cancel' },
       {
         text: 'Confirm all',
@@ -1194,6 +1207,8 @@ function Main() {
                 onRemind={() => setRemind({ contactId: null })}
                 onSettings={() => setTab('settings')}
                 promo={showPromo ? { onOpen: () => setProOpen('backup'), onDismiss: dismissPromo } : null}
+                pending={pendingBy}
+                onConfirm={(c) => confirmAll(c)}
               />
             )}
             {tab === 'activity' && (
@@ -1501,7 +1516,7 @@ function TabItem({ icon, active, onPress }) {
 }
 
 // ───────────────────────── Home ─────────────────────────
-function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings, promo }) {
+function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings, promo, pending = {}, onConfirm }) {
   const others = Object.entries(stats.byCur || {}).filter(([code, t]) => code !== APP.currency && (t.receive || t.pay));
   const [filter, setFilter] = useState('all');
   const [searching, setSearching] = useState(false);
@@ -1518,6 +1533,9 @@ function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFl
     const qq = q.trim().toLowerCase();
     return !qq || c.name.toLowerCase().includes(qq);
   });
+  // people waiting on my confirmation come first
+  const waiting = (c) => (pending[c.id] ? 1 : 0);
+  list.sort((x, y) => waiting(y) - waiting(x));
 
   const header = (
     <View>
@@ -1628,6 +1646,8 @@ function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFl
       renderItem={({ item, index }) => {
         const b = stats.bal[item.id] || 0;
         const last = stats.last[item.id];
+        const pend = pending[item.id] || [];
+        const waitN = pend.length;
         return (
           <PressScale scaleTo={0.98} entering={enterRow(index)} layout={rowLayout} onPress={() => onOpen(item.id)} style={({ pressed }) => [s.row, pressed && { backgroundColor: C.surface2 }]}>
             <Avatar name={item.name} />
@@ -1635,14 +1655,26 @@ function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFl
               <Text style={s.rowTitle} numberOfLines={1}>
                 {item.name}
               </Text>
-              <Text style={s.rowSub}>{last ? fmtShort(last) : 'No activity'}</Text>
+              {waitN > 0 ? (
+                <Text style={[s.rowSub, { color: '#FFB86B' }]} numberOfLines={1}>
+                  {waitN === 1 ? `Added ${moneyOf(item)(pend[0].amount)} · needs your OK` : `${waitN} new entries · need your OK`}
+                </Text>
+              ) : (
+                <Text style={s.rowSub}>{last ? fmtShort(last) : 'No activity'}</Text>
+              )}
             </View>
-            <View style={{ alignItems: 'flex-end' }}>
-              <Text style={[s.rowAmt, NUM]}>{moneyOf(item)(b)}</Text>
-              <Text style={[s.rowDelta, { color: b > 0 ? C.pos : b < 0 ? C.neg : C.faint }]}>
-                {b > 0 ? 'Owes you' : b < 0 ? 'You owe' : 'Settled'}
-              </Text>
-            </View>
+            {waitN > 0 ? (
+              <Pressable onPress={() => onConfirm(item)} hitSlop={8} style={({ pressed }) => [s.confirmChip, pressed && { opacity: 0.8 }]}>
+                <Text style={s.confirmChipTxt}>{waitN > 1 ? `Confirm ${waitN}` : 'Confirm'}</Text>
+              </Pressable>
+            ) : (
+              <View style={{ alignItems: 'flex-end' }}>
+                <Text style={[s.rowAmt, NUM]}>{moneyOf(item)(b)}</Text>
+                <Text style={[s.rowDelta, { color: b > 0 ? C.pos : b < 0 ? C.neg : C.faint }]}>
+                  {b > 0 ? 'Owes you' : b < 0 ? 'You owe' : 'Settled'}
+                </Text>
+              </View>
+            )}
           </PressScale>
         );
       }}
@@ -4132,6 +4164,8 @@ const s = StyleSheet.create({
   noMatch: { fontFamily: F.m, color: C.faint, textAlign: 'center', padding: 30 },
   footHint: { fontFamily: F.m, color: C.faint, textAlign: 'center', fontSize: 12, marginTop: 10 },
 
+  confirmChip: { backgroundColor: '#FFB86B', borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8 },
+  confirmChipTxt: { fontFamily: F.b, color: '#1A1205', fontSize: 13 },
   promo: { flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginHorizontal: 16, marginTop: 16, padding: 14, borderRadius: 16, backgroundColor: '#17141F', borderWidth: 1, borderColor: '#2C2545' },
   promoIcon: { width: 34, height: 34, borderRadius: 11, backgroundColor: '#221D36', alignItems: 'center', justifyContent: 'center' },
   promoTitle: { fontFamily: F.b, color: C.text, fontSize: 14.5 },
