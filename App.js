@@ -49,7 +49,7 @@ import {
   clearDeviceFiles,
 } from './features';
 import { useCloud } from './cloudSync';
-import { usePro, PRO_FEATURES, FREE_INVOICES } from './pro';
+import { usePro, PRO_FEATURES, FREE_INVOICES, FREE_SHARES } from './pro';
 import { updateWidget } from './widget';
 import { reportCrash } from './cloud';
 import { Animated, FadeIn, FadeOut, FadeInDown, EASE, PressScale, SlidingSegmented, enterRow, rowLayout, useCountUp, usePop, useLift } from './motion';
@@ -143,6 +143,7 @@ function makeMoney(cur) {
 }
 
 const SITE = 'https://sufi11x.github.io/settle';
+const STORE_URL = 'https://play.google.com/store/apps/details?id=app.settle.ledger';
 const SUPPORT_EMAIL = 'heelo1127@gmail.com';
 const DEFAULT_SETTINGS = { currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null, auto: { on: true, freq: 'daily' } };
 const APP_VERSION = Constants.expoConfig?.version || '1.0.0';
@@ -666,7 +667,8 @@ function Main() {
   const [proOpen, setProOpen] = useState(null); // reason key, or null
   const needPro = (why) => (pro.active ? true : (setProOpen(why || 'general'), false));
   // cloud sync and shared ledgers are Pro features: sync pauses when Pro isn't active
-  const cloud = useCloud({ loaded: loaded && pro.active, data: { contacts, entries, invoices, settings }, setters, onIncoming });
+  // shared ledgers sync for everyone who signs in; personal cloud backup is Pro
+  const cloud = useCloud({ loaded, personal: pro.active, data: { contacts, entries, invoices, settings }, setters, onIncoming });
   const [authOpen, setAuthOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
@@ -687,7 +689,6 @@ function Main() {
       if (!m) return;
       setJoinCode(m[1].toUpperCase());
       setOpenId(null);
-      if (!proRef.current.active) return setProOpen('shared');
       if (cloudRef.current.session) setJoinOpen(true);
       else {
         setAuthOpen(true);
@@ -704,10 +705,10 @@ function Main() {
   proRef.current = pro;
   // after signing in from an invite link, continue to the join sheet
   useEffect(() => {
-    if (cloud.session && joinCode && !joinOpen && pro.active) setJoinOpen(true);
-  }, [cloud.session, pro.active]);
-  const needAccount = () => (!needPro('shared') ? false : cloud.session ? true : (setAuthOpen(true), false));
-  const signIn = () => needPro('sync') && setAuthOpen(true);
+    if (cloud.session && joinCode && !joinOpen) setJoinOpen(true);
+  }, [cloud.session]);
+  const needAccount = () => (cloud.session ? true : (setAuthOpen(true), false));
+  const signIn = () => setAuthOpen(true); // free: needed for shared ledgers; backup itself is Pro
 
   // ── gentle Pro promotion on Home. Rules: free + not signed in, 5+ contacts, app used
   // for 3+ days, at most once every 30 days after a dismiss, and never after 3 dismisses.
@@ -729,7 +730,6 @@ function Main() {
     !!promoState &&
     loaded &&
     !pro.active &&
-    !cloud.session &&
     contacts.length >= 5 &&
     Date.now() - (promoState.firstSeen || Date.now()) >= 3 * DAY &&
     (promoState.dismissals || 0) < 3 &&
@@ -752,6 +752,8 @@ function Main() {
   };
 
   const shareLedger = async (contact) => {
+    const sharing = contacts.filter((c) => c.ledger?.role === 'owner').length;
+    if (!pro.active && sharing >= FREE_SHARES) return setProOpen('shared');
     if (!needAccount()) return;
     try {
       const info = await cloud.shareContact(contact, settings.name.trim() || cloud.session.user.email.split('@')[0], codeOf(contact));
@@ -766,7 +768,8 @@ function Main() {
   const sendInvite = (contact) => {
     const me = settings.name.trim() || 'I';
     Share.share({
-      message: `${me} shared our balance with you on Settle, so we both see the same numbers.\n\nTap to join: ${SITE}/join.html?code=${contact.ledger.code}\n\nOr in Settle: Contact → "Join a shared ledger" → code ${contact.ledger.code}`,
+      // code only: no links to any personal site; the code is all the other person needs
+      message: `${me} shared our balance with you on Settle, so we both see the same numbers.\n\nYour invite code: ${contact.ledger.code}\n\nTo join: open Settle → tap Contact → "Have an invite code?" → enter the code. You don't need to add me first.\n\nDon't have Settle yet? Get it on Google Play: ${STORE_URL}`,
     }).catch(() => {});
   };
   const stopSharing = (contact) =>
@@ -1070,7 +1073,13 @@ function Main() {
     Alert.alert('Signed out', 'Your data was removed from this phone. Sign in again to get it all back.');
   };
   const signOut = () =>
-    Alert.alert('Sign out?', 'Everything is saved to your account first, then removed from this phone. Sign in again to get it all back.', [
+    !pro.active
+      ? // free: contacts aren't backed up online, so they must stay on the phone
+        Alert.alert('Sign out?', 'Your contacts stay on this phone, because cloud backup is part of Settle Pro. Shared ledgers stop updating until you sign in again.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Sign out', style: 'destructive', onPress: () => cloud.signOut().catch(() => {}) },
+        ])
+      : Alert.alert('Sign out?', 'Everything is saved to your account first, then removed from this phone. Sign in again to get it all back.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Sign out', style: 'destructive', onPress: () => doSignOut() },
     ]);
@@ -1277,6 +1286,14 @@ function Main() {
           style={[StyleSheet.absoluteFill, s.screenLayer]}
         >
         <ContactScreen
+          shareNote={
+            pro.active
+              ? null
+              : (() => {
+                  const used = contacts.filter((c) => c.ledger?.role === 'owner').length;
+                  return used >= FREE_SHARES ? `You've shared with ${FREE_SHARES} people · more with Pro` : `Free plan: ${used} of ${FREE_SHARES} shares used`;
+                })()
+          }
           insets={insets}
           money={moneyOf(open)}
           contact={open}
@@ -1890,13 +1907,13 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
                 <Text style={s.groupText} numberOfLines={1}>
                   {cloud.session.user.email}
                 </Text>
-                <Text style={[s.groupSub, (cloud.status.state === 'error' || !pro.active) && { color: C.neg }]} numberOfLines={2}>
-                  {!pro.active
-                    ? 'Sync paused · Settle Pro is not active'
-                    : cloud.status.state === 'syncing'
+                <Text style={[s.groupSub, cloud.status.state === 'error' && { color: C.neg }]} numberOfLines={2}>
+                  {cloud.status.state === 'syncing'
                     ? 'Syncing…'
                     : cloud.status.state === 'error'
                     ? `Sync paused: ${cloud.status.error}`
+                    : !pro.active
+                    ? 'Shared ledgers on · backup needs Pro'
                     : cloud.status.last
                     ? `Synced ${fmtShort(cloud.status.last)}`
                     : 'Signed in'}
@@ -1906,10 +1923,17 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
                 <Feather name="refresh-cw" size={17} color={C.accent} />
               </Pressable>
             </View>
+            {!pro.active && (
+              <Pressable onPress={() => onPro('sync')} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
+                <Feather name="upload-cloud" size={18} color={C.accent} />
+                <Text style={s.groupText}>Back up all my contacts</Text>
+                <Text style={s.proTag}>PRO</Text>
+                <Feather name="chevron-right" size={18} color={C.faint} />
+              </Pressable>
+            )}
             <Pressable onPress={onJoin} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
               <Feather name="user-check" size={18} color={C.sub} />
               <Text style={s.groupText}>Join a shared ledger</Text>
-              {!pro.active && <Text style={s.proTag}>PRO</Text>}
               <Feather name="chevron-right" size={18} color={C.faint} />
             </Pressable>
             <Pressable
@@ -1930,7 +1954,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
             <Feather name="cloud" size={18} color={C.accent} />
             <View style={{ flex: 1, paddingVertical: 10 }}>
               <Text style={s.groupText}>Sign in to sync & share</Text>
-              <Text style={s.groupSub}>{pro.active ? 'Use Settle on all your devices and share ledgers' : 'Settle Pro · use Settle on all your devices'}</Text>
+              <Text style={s.groupSub}>{pro.active ? 'Use Settle on all your devices and share ledgers' : 'Free · share balances with friends'}</Text>
             </View>
             <Feather name="chevron-right" size={18} color={C.faint} />
           </Pressable>
@@ -2189,7 +2213,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
 }
 
 // ───────────────────────── Contact ─────────────────────────
-function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onEditEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest, signedIn, onShare, onInvite, onStopSharing, onConfirmAll }) {
+function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdit, onDelete, onDeleteEntry, onEditEntry, onFlow, onRemind, onStatement, onInvoice, interest, onInterest, signedIn, onShare, onInvite, onStopSharing, onConfirmAll, shareNote }) {
   const first = contact.name.split(' ')[0];
   const rows = useMemo(() => {
     let run = 0;
@@ -2263,7 +2287,8 @@ function ContactScreen({ insets, money, contact, balance, entries, onBack, onEdi
           </View>
           <View style={{ flex: 1, marginLeft: 12 }}>
             <Text style={[s.rowTitle, { fontSize: 15 }]}>Share this ledger with {first}</Text>
-            <Text style={[s.rowSub, { marginTop: 2 }]}>{signedIn ? 'You both see one balance. Each entry needs the other’s OK.' : 'Sign in to share a live balance with them.'}</Text>
+            <Text style={[s.rowSub, { marginTop: 2 }]}>{signedIn ? 'You both see one balance. Each entry needs the other’s OK.' : 'Sign in (free) to share a live balance with them.'}</Text>
+            {!!shareNote && <Text style={[s.rowSub, { marginTop: 4, color: C.accent }]}>{shareNote}</Text>}
           </View>
           <Feather name="chevron-right" size={18} color={C.faint} />
         </Pressable>
@@ -2829,7 +2854,7 @@ function JoinSheet({ visible, defaultName, initialCode, onClose, onJoin }) {
     <Sheet visible={visible} onClose={onClose}>
       <Text style={s.sheetTitle}>Join a shared ledger</Text>
       <Text style={[s.emptyHint, { textAlign: 'left', marginTop: -8, marginBottom: 14, paddingHorizontal: 4 }]}>
-        Enter the 8-character code you were sent. You'll both see the same balance.
+        Enter the 8-character code you were sent. Settle adds the person to your contacts for you, and you'll both see the same balance.
       </Text>
       <TextInput
         value={code}
@@ -3828,7 +3853,8 @@ function PaymentSheet({ visible, cur, money, due, onClose, onSave }) {
 // ───────────────────────── Sheets ─────────────────────────
 const PRO_WHY = {
   sync: 'Cloud sync is part of Settle Pro',
-  shared: 'Shared ledgers are part of Settle Pro',
+  shared: `Free plan shares with up to ${FREE_SHARES} people`,
+  sync: 'Back up all your contacts and use them on every phone',
   invoices: `You've used your ${FREE_INVOICES} free invoices`,
   excel: 'Excel export is part of Settle Pro',
   logo: 'Your logo on invoices is part of Settle Pro',

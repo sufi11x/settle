@@ -19,13 +19,14 @@ const PRO_IDS = [PRO_SUB, PRO_LIFETIME];
 // Test builds (not for the store) have Pro switched on so every feature can be tried.
 export const TEST_UNLOCK = !!Constants.expoConfig?.extra?.proUnlocked;
 export const FREE_INVOICES = 3;
+export const FREE_SHARES = 2; // free users can share their ledger with up to 2 people; joining is always free
 const KEY = 'settle:pro';
 // If Google Play can't be reached, a previously confirmed Pro stays on for this long.
 const GRACE = 7 * 86400000;
 
 export const PRO_FEATURES = [
-  { icon: 'refresh-cw', title: 'Cloud sync', body: 'Your ledger on every phone, backed up online' },
-  { icon: 'users', title: 'Shared ledgers', body: 'Both sides see and confirm the same balance' },
+  { icon: 'refresh-cw', title: 'Cloud backup & sync', body: 'All your contacts on every phone, backed up online' },
+  { icon: 'users', title: 'Share with everyone', body: `Free plan shares with ${FREE_SHARES} people · joining is always free` },
   { icon: 'file-text', title: 'Unlimited invoices', body: `Free plan includes ${FREE_INVOICES}` },
   { icon: 'grid', title: 'Excel export', body: 'Every transaction in a spreadsheet' },
   { icon: 'image', title: 'Your logo on PDFs', body: 'Branded invoices and statements' },

@@ -13,7 +13,11 @@ const back = (iso) => new Date(Math.max(0, Date.parse(iso) - OVERLAP_MS)).toISOS
 const freshMeta = (userId) => ({ userId, cursor: EPOCH, synced: {}, ledgerCursor: EPOCH, shared: {} });
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
-export function useCloud({ loaded, data, setters, onIncoming }) {
+// `personal`: back up and sync my own contacts/entries/invoices/settings (Settle Pro).
+// Shared ledgers always sync once signed in, free or Pro.
+export function useCloud({ loaded, personal = true, data, setters, onIncoming }) {
+  const personalRef = useRef(personal);
+  personalRef.current = personal;
   const [session, setSession] = useState(null);
   const [status, setStatus] = useState({ state: 'idle', last: null, error: null });
   const dataRef = useRef(data);
@@ -70,11 +74,12 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
       if (!metaRef.current || metaRef.current.userId !== myId) metaRef.current = freshMeta(myId);
       const meta = metaRef.current;
 
-      // 1) pull my personal records
-      const rows = await api.pullRecords(back(meta.cursor));
+      const personalOn = personalRef.current;
+      // 1) pull my personal records (Pro only)
+      const rows = personalOn ? await api.pullRecords(back(meta.cursor)) : [];
       let cursor = meta.cursor;
       for (const r of rows) if (r.updated_at > cursor) cursor = r.updated_at;
-      const pulled = applyPulled(dataRef.current, rows, meta.synced);
+      const pulled = personalOn ? applyPulled(dataRef.current, rows, meta.synced) : { data: dataRef.current, synced: meta.synced, changed: false };
       let d = pulled.data;
       meta.synced = pulled.synced;
 
@@ -189,7 +194,7 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
       const MAX_PER_SYNC = 8;
       let up = 0;
       let down = 0;
-      for (let i = 0; i < entries.length; i++) {
+      for (let i = 0; personalOn && i < entries.length; i++) {
         const e = entries[i];
         if (e.shared) continue;
         if (e.photo && !e.photoKey && up < MAX_PER_SYNC && receiptExists(e.photo)) {
@@ -207,13 +212,13 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
         }
       }
       const liveKeys = new Set(entries.map((e) => e.photoKey).filter(Boolean));
-      const orphans = (meta.photoKeys || []).filter((k) => !liveKeys.has(k));
+      const orphans = personalOn ? (meta.photoKeys || []).filter((k) => !liveKeys.has(k)) : [];
       if (orphans.length) {
         try {
           await api.removeReceipts(orphans);
         } catch (err) {}
       }
-      meta.photoKeys = [...liveKeys];
+      if (personalOn) meta.photoKeys = [...liveKeys];
 
       d = { ...d, contacts, entries };
       // only touch app state when something really changed; committing an identical copy
@@ -223,8 +228,8 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
       if (changed) commit(d);
       else d = { ...d, contacts: cur.contacts, entries: cur.entries };
 
-      // 5) push my personal changes
-      const { upserts, deletes } = diff(snapshot(d), meta.synced);
+      // 5) push my personal changes (Pro only)
+      const { upserts, deletes } = personalOn ? diff(snapshot(d), meta.synced) : { upserts: [], deletes: [] };
       if (upserts.length || deletes.length) {
         const ts = await api.pushRecords(myId, upserts, deletes);
         for (const u of upserts) meta.synced[`${u.kind}:${u.id}`] = JSON.stringify(u.data);
@@ -263,6 +268,9 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
   }, [data.contacts, data.entries, data.invoices, data.settings]);
   const syncRef = useRef(syncNow);
   syncRef.current = syncNow;
+  useEffect(() => {
+    if (personal && session && loaded) syncRef.current();
+  }, [personal]);
   // instant: the server tells us when the other person changes a shared ledger
   useEffect(() => {
     if (!session || !loaded) return;
@@ -316,7 +324,7 @@ export function useCloud({ loaded, data, setters, onIncoming }) {
     const meta = metaRef.current;
     if (!lastOk.current || !meta) return false;
     const d = dataRef.current;
-    const { upserts, deletes } = diff(snapshot(d), meta.synced);
+    const { upserts, deletes } = personalRef.current ? diff(snapshot(d), meta.synced) : { upserts: [], deletes: [] };
     const sharedPending = d.entries.some((e) => e.shared?.by === 'me' && (!meta.shared[e.id] || meta.shared[e.id].sig !== sharedSig(e)));
     return !upserts.length && !deletes.length && !sharedPending;
   };
