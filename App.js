@@ -64,8 +64,9 @@ const ANIM = {
   sheetIn: SlideInDown.duration(300).easing(EASE),
   rowOut: FadeOut.duration(160),
   // gentle: start at 94% and fade up, no overshoot
-  zoomSoft: ZoomIn.duration(240).easing(EASE).withInitialValues({ transform: [{ scale: 0.94 }] }),
-  zoomBouncy: ZoomIn.duration(260).easing(EASE).withInitialValues({ transform: [{ scale: 0.92 }] }),
+  // plain fades: calm, and they never shift layout
+  zoomSoft: FadeIn.duration(240).easing(EASE),
+  zoomBouncy: FadeIn.duration(260).easing(EASE),
   cardIn: FadeInDown.duration(300).easing(EASE).withInitialValues({ transform: [{ translateY: 8 }] }),
   cardOut: FadeOut.duration(180),
   heroIn: FadeInDown.duration(320).easing(EASE).withInitialValues({ transform: [{ translateY: 8 }] }),
@@ -672,7 +673,6 @@ function Main() {
   const [authOpen, setAuthOpen] = useState(false);
   const [joinOpen, setJoinOpen] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
-  const [joinCode, setJoinCode] = useState('');
   const [onboarded, setOnboarded] = useState(null);
   useEffect(() => {
     AsyncStorage.getItem('settle:onboarded')
@@ -683,30 +683,20 @@ function Main() {
     setOnboarded(true);
     AsyncStorage.setItem('settle:onboarded', '1').catch(() => {});
   };
-  useEffect(() => {
-    const handle = (url) => {
-      const m = /join\/([A-Za-z0-9]{8})/.exec(url || '') || /[?&]code=([A-Za-z0-9]{8})/.exec(url || '');
-      if (!m) return;
-      setJoinCode(m[1].toUpperCase());
-      setOpenId(null);
-      if (cloudRef.current.session) setJoinOpen(true);
-      else {
-        setAuthOpen(true);
-        Alert.alert('Sign in to join', 'Sign in first, then the invite code will be filled in for you.');
-      }
-    };
-    Linking.getInitialURL().then(handle).catch(() => {});
-    const sub = Linking.addEventListener('url', (e) => handle(e.url));
-    return () => sub.remove();
-  }, []);
   const cloudRef = useRef(null);
   cloudRef.current = cloud;
   const proRef = useRef(pro);
   proRef.current = pro;
-  // after signing in from an invite link, continue to the join sheet
+  // the ONLY way to join: Settings → "Join a shared ledger". If not signed in yet,
+  // sign in first and then continue straight to the code screen.
+  const [joinAfterSignIn, setJoinAfterSignIn] = useState(false);
   useEffect(() => {
-    if (cloud.session && joinCode && !joinOpen) setJoinOpen(true);
+    if (cloud.session && joinAfterSignIn) {
+      setJoinAfterSignIn(false);
+      setTimeout(() => setJoinOpen(true), 350);
+    }
   }, [cloud.session]);
+  const openJoin = () => (cloud.session ? setJoinOpen(true) : (setJoinAfterSignIn(true), setAuthOpen(true)));
   const needAccount = () => (cloud.session ? true : (setAuthOpen(true), false));
   const signIn = () => setAuthOpen(true); // free: needed for shared ledgers; backup itself is Pro
 
@@ -769,7 +759,7 @@ function Main() {
     const me = settings.name.trim() || 'I';
     Share.share({
       // code only: no links to any personal site; the code is all the other person needs
-      message: `${me} shared our balance with you on Settle, so we both see the same numbers.\n\nYour invite code: ${contact.ledger.code}\n\nTo join: open Settle → tap Contact → "Have an invite code?" → enter the code. You don't need to add me first.\n\nDon't have Settle yet? Get it on Google Play: ${STORE_URL}`,
+      message: `Hi! ${me === 'I' ? "I've" : `${me} has`} invited you to a shared ledger on Settle, so we both see the same balance and confirm every entry.\n\nInvite code: ${contact.ledger.code}\n\nHow to join:\n1. Open Settle (free on Google Play: ${STORE_URL})\n2. Tap your profile picture at the top left\n3. Tap "Join a shared ledger" and enter the code\n\nYou don't need to add me as a contact first; Settle does that for you.`,
     }).catch(() => {});
   };
   const stopSharing = (contact) =>
@@ -1175,6 +1165,8 @@ function Main() {
       for (let guard = 0; guard < 24; guard++) {
         const at = nextIssue(prev.issueDate, prev.repeat);
         if (!(at <= Date.now())) break;
+        // free plan: recurring invoices count toward the free invoice limit too
+        if (!pro.active && invoices.length + made.length >= FREE_INVOICES) break;
         const id = uid();
         const number = invNumber(n++);
         const inv = { ...prev, id, number, issueDate: at, payments: [], entryId: null };
@@ -1192,7 +1184,7 @@ function Main() {
       if (madeEntries.length) setEntries((es) => [...es, ...madeEntries]);
       setSettings((st) => ({ ...st, nextInvoice: n }));
     }
-  }, [loaded, now, invoices.length]);
+  }, [loaded, now, invoices.length, pro.active]);
 
   if (!loaded) return <View style={{ flex: 1, backgroundColor: C.bg }} />;
 
@@ -1266,7 +1258,7 @@ function Main() {
                 onPro={(why) => setProOpen(why || 'general')}
                 onBackupNow={() => maybeAutoBackup(true).then((r) => r && Alert.alert('Backed up', r.folderOk === false ? 'Saved on this phone, but the backup folder could not be reached. Choose it again.' : 'Your data was saved.'))}
                 onChooseFolder={chooseBackupFolder}
-                onJoin={() => (needAccount() ? setJoinOpen(true) : null)}
+                onJoin={openJoin}
                 onDeleteAccount={deleteAccount}
                 onSignOut={signOut}
                 signingOut={signingOut}
@@ -1391,7 +1383,6 @@ function Main() {
         initial={contactForm?.mode === 'edit' ? byId[contactForm.id] : null}
         onCancel={() => setContactForm(null)}
         onSave={saveContact}
-        onJoin={() => (setContactForm(null), needAccount() && setJoinOpen(true))}
       />
       <RemindSheet
         state={remind}
@@ -1417,8 +1408,7 @@ function Main() {
       <JoinSheet
         visible={joinOpen}
         defaultName={settings.name}
-        initialCode={joinCode}
-        onClose={() => (setJoinOpen(false), setJoinCode(''))}
+        onClose={() => setJoinOpen(false)}
         onJoin={async (code, name) => {
           const L = await cloud.join(code, name);
           setJoinOpen(false);
@@ -1886,7 +1876,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
           <Image source={require('./assets/logo-mark.png')} style={s.proMark} />
           <View style={{ flex: 1 }}>
             <Text style={s.proTitle}>Upgrade to Settle Pro</Text>
-            <Text style={s.proSub}>Cloud sync, shared ledgers, unlimited invoices, Excel and your logo</Text>
+            <Text style={s.proSub}>Cloud backup, unlimited sharing and invoices, Excel and your logo</Text>
           </View>
           <Feather name="chevron-right" size={18} color={C.accent} />
         </PressScale>
@@ -1896,6 +1886,18 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
           <Text style={[s.linkTxt, { fontSize: 13, color: C.sub }]}>Restore purchase</Text>
         </Pressable>
       )}
+
+      <Text style={s.groupLabel}>SHARED LEDGERS</Text>
+      <View style={s.group}>
+        <Pressable onPress={onJoin} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+          <Feather name="user-plus" size={18} color={C.accent} />
+          <View style={{ flex: 1, paddingVertical: 10 }}>
+            <Text style={s.groupText}>Join a shared ledger</Text>
+            <Text style={s.groupSub}>Got an invite code? Enter it here · free</Text>
+          </View>
+          <Feather name="chevron-right" size={18} color={C.faint} />
+        </Pressable>
+      </View>
 
       <Text style={s.groupLabel}>ACCOUNT & SYNC</Text>
       <View style={s.group}>
@@ -1931,11 +1933,6 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
                 <Feather name="chevron-right" size={18} color={C.faint} />
               </Pressable>
             )}
-            <Pressable onPress={onJoin} style={({ pressed }) => [s.groupRow, s.groupDivider, pressed && { backgroundColor: C.surface2 }]}>
-              <Feather name="user-check" size={18} color={C.sub} />
-              <Text style={s.groupText}>Join a shared ledger</Text>
-              <Feather name="chevron-right" size={18} color={C.faint} />
-            </Pressable>
             <Pressable
               onPress={onSignOut}
               disabled={signingOut}
@@ -3992,7 +3989,7 @@ function Sheet({ visible, onClose, children }) {
   );
 }
 
-function ContactForm({ visible, initial, onCancel, onSave, onJoin }) {
+function ContactForm({ visible, initial, onCancel, onSave }) {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [currency, setCurrency] = useState(null); // null = app default
@@ -4041,11 +4038,6 @@ function ContactForm({ visible, initial, onCancel, onSave, onJoin }) {
       </ScrollView>
       {initial && (initial.currency || null) !== (currency || null) && (
         <Text style={[s.fieldNote, { marginTop: 0, marginBottom: 8 }]}>Existing amounts keep their numbers; only the currency label changes.</Text>
-      )}
-      {!initial && (
-        <Pressable onPress={onJoin} style={{ alignItems: 'center', paddingVertical: 10, marginTop: -4 }}>
-          <Text style={[s.linkTxt, { fontSize: 13 }]}>Have an invite code? Join a shared ledger</Text>
-        </Pressable>
       )}
       <Pressable
         disabled={!ok}
