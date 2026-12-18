@@ -75,6 +75,7 @@ tap "EDIT:"
 adb shell input text "Ali"; sleep 1
 tap "Add contact"
 sleep 3; shot after-add
+back
 for i in 1 2; do adb shell input swipe 160 520 160 140 400; sleep 1; done
 sleep 10; shot home-ad; alive "home ad" || exit 0
 tab_last
