@@ -103,15 +103,15 @@
       [
         "react-native-google-mobile-ads",
         {
-          "androidAppId": "ca-app-pub-3940256099942544~3347511713",
+          "androidAppId": "ca-app-pub-4604682553657362~2500459537",
           "delayAppMeasurementInit": true
         }
       ]
     ],
     "scheme": "settle",
     "extra": {
-      "admobNative": "TEST",
-      "admobRewarded": "TEST"
+      "admobNative": "ca-app-pub-4604682553657362/7526068856",
+      "admobRewarded": "ca-app-pub-4604682553657362/6555767965"
     }
   }
 }
