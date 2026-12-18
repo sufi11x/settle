@@ -84,6 +84,7 @@ import {
   Inter_800ExtraBold,
 } from '@expo-google-fonts/inter';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { AdNative, useRewarded, useCredits, spendCredit, creditFor, privacyOptionsRequired, openPrivacyOptions } from './ads';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 // ───────────────────────── Theme ─────────────────────────
@@ -666,6 +667,11 @@ function Main() {
   }, []);
   const pro = usePro({ onMessage: (t, b) => Alert.alert(t, b) });
   const [proOpen, setProOpen] = useState(null); // reason key, or null
+  const adCredits = useCredits();
+  const onAdUnlock = (why) => {
+    setProOpen(null);
+    setTimeout(() => Alert.alert('Unlocked', why === 'invoices' ? 'You can create one more invoice now.' : 'Your next Excel export is unlocked. Tap export again.'), 450);
+  };
   const needPro = (why) => (pro.active ? true : (setProOpen(why || 'general'), false));
   // cloud sync and shared ledgers are Pro features: sync pauses when Pro isn't active
   // shared ledgers sync for everyone who signs in; personal cloud backup is Pro
@@ -737,7 +743,8 @@ function Main() {
     }
   }, [pro.active]);
   const openInvoiceForm = (st) => {
-    if (invoices.length >= FREE_INVOICES && !pro.active) return setProOpen('invoices');
+    // over the free limit: a credit from watching an ad allows one more
+    if (invoices.length >= FREE_INVOICES && !pro.active && !creditFor('invoices')) return setProOpen('invoices');
     setInvoiceForm(st);
   };
 
@@ -949,7 +956,7 @@ function Main() {
 
   // ── Excel export of everything
   const exportAll = () => {
-    if (!needPro('excel')) return;
+    if (!pro.active && !spendCredit('excel')) return void setProOpen('excel');
     const name = (id) => byId[id]?.name || '';
     const sortedEntries = [...effEntries].filter((e) => byId[e.contactId]).sort((a, b) => a.date - b.date);
     excelExport(
@@ -1086,6 +1093,7 @@ function Main() {
 
   // invoices
   const createInvoice = (draft) => {
+    if (!pro.active && invoices.length >= FREE_INVOICES && !spendCredit('invoices')) return setProOpen('invoices');
     const id = uid();
     const number = invNumber(settings.nextInvoice || 1);
     const inv = { ...draft, id, number, issueDate: Date.now(), payments: [], seriesId: draft.repeat && draft.repeat !== 'none' ? id : null };
@@ -1210,6 +1218,7 @@ function Main() {
                 promo={showPromo ? { onOpen: () => setProOpen('backup'), onDismiss: dismissPromo } : null}
                 pending={pendingBy}
                 onConfirm={(c) => confirmAll(c)}
+                showAd={!pro.active}
               />
             )}
             {tab === 'activity' && (
@@ -1348,7 +1357,8 @@ function Main() {
         entries={effEntries}
         byId={byId}
         business={business}
-        canExcel={pro.active}
+        canExcel={pro.active || adCredits.excel > 0}
+        onExcelUsed={() => !pro.active && spendCredit('excel')}
         onNeedPro={() => setProOpen('excel')}
         onClose={() => setStatement(null)}
       />
@@ -1396,7 +1406,7 @@ function Main() {
         onClose={() => setRemind(null)}
       />
       <AuthSheet visible={authOpen} cloud={cloud} onClose={() => setAuthOpen(false)} />
-      <ProSheet reason={proOpen} pro={pro} onClose={() => setProOpen(null)} />
+      <ProSheet reason={proOpen} pro={pro} onClose={() => setProOpen(null)} onUnlocked={onAdUnlock} />
       <RestoreSheet visible={restoreOpen} onClose={() => setRestoreOpen(false)} onPickAuto={restoreAuto} onPickFile={restore} />
       <AvatarSheet
         visible={avatarOpen}
@@ -1523,7 +1533,7 @@ function TabItem({ icon, active, onPress }) {
 }
 
 // ───────────────────────── Home ─────────────────────────
-function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings, promo, pending = {}, onConfirm }) {
+function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFlow, onAddContact, onRemind, onSettings, promo, pending = {}, onConfirm, showAd }) {
   const others = Object.entries(stats.byCur || {}).filter(([code, t]) => code !== APP.currency && (t.receive || t.pay));
   const [filter, setFilter] = useState('all');
   const [searching, setSearching] = useState(false);
@@ -1632,6 +1642,7 @@ function HomeTab({ insets, money, stats, contacts, profile, avatar, onOpen, onFl
       data={list}
       keyExtractor={(c) => c.id}
       ListHeaderComponent={header}
+      ListFooterComponent={showAd && contacts.length > 0 ? <AdNative /> : null}
       keyboardShouldPersistTaps="handled"
       contentContainerStyle={{ paddingBottom: 24 }}
       ListEmptyComponent={
@@ -2188,6 +2199,7 @@ function SettingsTab({ insets, settings, onChange, onEditAvatar, onDeleteAccount
           <Text style={s.groupText}>Privacy policy</Text>
           <Feather name="external-link" size={16} color={C.faint} />
         </Pressable>
+        <AdChoicesRow />
         <Pressable
           onPress={() =>
             Linking.openURL(`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent(`Settle support (v${APP_VERSION})`)}`).catch(() =>
@@ -3079,7 +3091,7 @@ function InterestSheet({ contact, cur, money, principal, onClose, onSave }) {
 }
 
 // ───────────────────────── Statement ─────────────────────────
-function StatementScreen({ state, insets, money, interest, entries, byId, business, canExcel, onNeedPro, onClose }) {
+function StatementScreen({ state, insets, money, interest, entries, byId, business, canExcel, onExcelUsed, onNeedPro, onClose }) {
   const [period, setPeriod] = useState('3M');
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState(APP.currency);
@@ -3150,6 +3162,7 @@ function StatementScreen({ state, insets, money, interest, entries, byId, busine
 
   const downloadExcel = () => {
     if (!canExcel) return onNeedPro();
+    onExcelUsed && onExcelUsed();
     const code = contact ? codeOf(contact) : data.code;
     const rows = [
       ['Statement', scopeName],
@@ -3860,8 +3873,11 @@ const PRO_WHY = {
 const planName = (p) => (p.type === 'in-app' ? 'Lifetime' : p.period === 'month' ? 'Monthly' : p.period === 'year' ? 'Yearly' : p.key);
 const planEvery = (p) => (p.type === 'in-app' ? 'one-time' : p.period ? `/ ${p.period}` : '');
 
-function ProSheet({ reason, pro, onClose }) {
+const AD_UNLOCK = { invoices: 'one more invoice', excel: 'one Excel export' };
+function ProSheet({ reason, pro, onClose, onUnlocked }) {
   const [sel, setSel] = useState(null);
+  const canAd = !pro.active && !!AD_UNLOCK[reason];
+  const rewarded = useRewarded(canAd);
   useEffect(() => {
     if (reason) setSel((pro.plans.find((p) => p.period === 'year') || pro.plans[0])?.key || null);
   }, [reason, pro.plans.length]);
@@ -3932,6 +3948,16 @@ function ProSheet({ reason, pro, onClose }) {
       {!pro.active && (
         <>
           {plan?.type === 'subs' && <Text style={s.proFine}>Renews automatically. Cancel anytime in Google Play.</Text>}
+          {canAd && rewarded.state !== 'none' && (
+            <Pressable
+              disabled={rewarded.state !== 'ready'}
+              onPress={() => rewarded.show(reason, (ok) => ok && onUnlocked && onUnlocked(reason))}
+              style={({ pressed }) => [s.adUnlock, rewarded.state !== 'ready' && { opacity: 0.5 }, pressed && { opacity: 0.8 }]}
+            >
+              <Feather name="play-circle" size={16} color={C.accent} />
+              <Text style={s.adUnlockTxt}>{rewarded.state === 'ready' ? `Watch a short ad for ${AD_UNLOCK[reason]}` : 'Loading ad…'}</Text>
+            </Pressable>
+          )}
           <Pressable onPress={pro.restore} style={{ alignItems: 'center', paddingVertical: 10 }}>
             <Text style={[s.linkTxt, { fontSize: 13 }]}>Restore purchase</Text>
           </Pressable>
@@ -4134,6 +4160,8 @@ function SheetOption({ icon, label, onPress, fa }) {
 
 // ───────────────────────── Styles ─────────────────────────
 const s = StyleSheet.create({
+  adUnlock: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 10, paddingVertical: 12, borderRadius: 14, borderWidth: 1, borderColor: C.line },
+  adUnlockTxt: { fontFamily: F.s, fontSize: 14, color: C.accent },
   topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16 },
   topTitle: { flex: 1, textAlign: 'center', fontFamily: F.s, fontSize: 17, color: C.text, marginHorizontal: 8 },
   iconBtn: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
@@ -4335,3 +4363,19 @@ const s = StyleSheet.create({
   lockLogoImg: { width: 54, height: 54 },
   lockTitle: { fontFamily: F.x, color: C.text, fontSize: 22, marginTop: 20 },
 });
+
+// Shown only where a consent form applies (UK, EEA, Switzerland), so people can change their ad choice.
+function AdChoicesRow() {
+  const [need, setNeed] = useState(false);
+  useEffect(() => {
+    privacyOptionsRequired().then(setNeed);
+  }, []);
+  if (!need) return null;
+  return (
+    <Pressable onPress={() => openPrivacyOptions()} style={({ pressed }) => [s.groupRow, pressed && { backgroundColor: C.surface2 }]}>
+      <Feather name="sliders" size={18} color={C.sub} />
+      <Text style={s.groupText}>Ad privacy choices</Text>
+      <Feather name="chevron-right" size={16} color={C.faint} />
+    </Pressable>
+  );
+}

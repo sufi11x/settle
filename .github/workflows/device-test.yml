@@ -1,0 +1,53 @@
+name: Device test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - name: Generate native Android project
+        run: npx expo prebuild --platform android --no-install
+        env:
+          CI: 1
+      - name: Build APK for the emulator (x86_64)
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=x86_64 || (sleep 30 && ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=x86_64)
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash scripts/device-test.sh
+      - name: Save results to a branch
+        if: always()
+        run: |
+          mkdir -p out && cd out
+          # blank out keys that GitHub push protection would reject (the ad SDK logs some)
+          for f in *.txt; do [ -f "$f" ] && sed -i -E 's/AIza[0-9A-Za-z_-]{20,}/AIza_REDACTED/g; s/(token|key|secret)=[^& ]+/\1=REDACTED/Ig' "$f"; done
+          git init -q && git checkout -q -b results
+          git add -A && git -c user.name=ci -c user.email=ci@example.com commit -qm "device test ${{ github.run_id }}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" results:refs/heads/device-test-${{ github.ref_name }} || { git rm -q --cached logcat-all.txt ads-log.txt logcat-crash.txt 2>/dev/null; git commit -q --amend -m "without logs" ; git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" results:refs/heads/device-test-${{ github.ref_name }}; }
