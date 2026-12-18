@@ -30,6 +30,7 @@ export const PRO_FEATURES = [
   { icon: 'file-text', title: 'Unlimited invoices', body: `Free plan includes ${FREE_INVOICES}` },
   { icon: 'grid', title: 'Excel export', body: 'Every transaction in a spreadsheet' },
   { icon: 'image', title: 'Your logo on PDFs', body: 'Branded invoices and statements' },
+  { icon: 'eye-off', title: 'No ads', body: 'A clean, ad-free Settle' },
 ];
 
 const periodLabel = (iso) => {
