@@ -145,7 +145,7 @@ function makeMoney(cur) {
 
 const SITE = 'https://sufi11x.github.io/settle';
 const STORE_URL = 'https://play.google.com/store/apps/details?id=app.settle.ledger';
-const SUPPORT_EMAIL = 'heelo1127@gmail.com';
+const SUPPORT_EMAIL = 'sufyansadiq2008@gmail.com';
 const DEFAULT_SETTINGS = { currency: 'USD', name: '', email: '', address: '', nextInvoice: 1, lock: false, notify: false, lastBackup: null, auto: { on: true, freq: 'daily' } };
 const APP_VERSION = Constants.expoConfig?.version || '1.0.0';
 
