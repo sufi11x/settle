@@ -71,14 +71,14 @@ PY
 shot start; alive start || exit 0
 tap "Skip"
 tap "Contact"
+tap "EDIT:"
 adb shell input text "Ali"; sleep 1
-adb shell input keyevent 111; sleep 1
 tap "Add contact"
 sleep 3; shot after-add
-for i in 1 2; do adb shell input swipe 540 1800 540 400 400; sleep 1; done
+for i in 1 2; do adb shell input swipe 160 520 160 140 400; sleep 1; done
 sleep 10; shot home-ad; alive "home ad" || exit 0
 tab_last
-for i in 1 2 3 4; do adb shell input swipe 540 1800 540 400 400; sleep 1; done
+for i in 1 2 3 4; do adb shell input swipe 160 520 160 140 400; sleep 1; done
 tap "Export to Excel"
 sleep 12; shot pro-sheet
 tap "Watch a short ad*"
