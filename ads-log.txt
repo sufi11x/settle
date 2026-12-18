@@ -1,0 +1,29 @@
+12-18 21:40:09.556  1439  3658 I Ads     : Parental control value is stale. Refreshing.
+12-18 21:40:09.557  1439  3658 W Ads     : Play store is not installed or the service for parental controls is not available.
+12-18 21:40:09.557  1439  3658 I Ads     : Initialized AdMob in container 23.18.18 (190800-535401451)
+12-18 21:40:19.405  1439  4597 I Ads     : Initialized AdMob in container 23.18.18 (190800-535401451)
+12-18 21:40:41.035  1403  5171 W PhenotypeConfigurationU: Update for unknown DeviceConfig package com.google.android.gms.admob [CONTEXT service_id=204 ]
+12-18 21:40:41.035  1403  5171 W PhenotypeConfigurationU: bwix: No package exists for config package: com.google.android.gms.admob
+12-18 21:40:47.220  3427  3427 I Ads     : JS: The jsLoaded GMSG has been sent (https://googleads.g.doubleclick.net/mads/static/sdk/native/sdk-core-v40.html:1123)
+12-18 21:40:47.253  3427  5768 I Ads     : This request is sent from a test device.
+12-18 21:40:47.300  3427  5731 W Ads     : Invoke Firebase method getInstance error.
+12-18 21:40:47.300  3427  5731 W Ads     : The Google Mobile Ads SDK will not integrate with Firebase. Admob/Firebase integration requires the latest Firebase SDK jar, but Firebase SDK is either missing or out of date
+12-18 21:40:47.365  3427  5765 W Ads     : Not retrying to fetch app settings
+12-18 21:40:47.653  3427  3427 I Ads     : JS: The jsLoaded GMSG has been sent (https://googleads.g.doubleclick.net/mads/static/mad/sdk/native/production/sdk-core-v40-impl.js?n=true&lv=sdk_20190107_RC02:1116)
+12-18 21:40:47.675  3427  5763 I Ads     : SDK version: afma-sdk-a-v263305000.263305000.0
+12-18 21:40:47.675  3427  5763 I Ads     : HTTP timeout: 60000 milliseconds.
+12-18 21:40:48.081  3427  3427 I Ads     : Received log message: <Google:HTML> Incorrect native ad response. Click actions were not properly specified
+12-18 21:40:48.081  3427  5729 I Ads     : Ad failed to load : 0
+12-18 21:40:50.488  5359  5430 I Ads     : Parental control value is stale. Refreshing.
+12-18 21:40:50.490  5359  5430 W Ads     : Play store is not installed or the service for parental controls is not available.
+12-18 21:40:50.490  5359  5430 I Ads     : Initialized AdMob in container 23.18.18 (190800-535401451)
+12-18 21:41:20.802  3427  5768 I Ads     : This request is sent from a test device.
+12-18 21:41:20.853  3427  6233 I Ads     : SDK version: afma-sdk-a-v263305000.263305000.0
+12-18 21:41:20.853  3427  6233 I Ads     : HTTP timeout: 60000 milliseconds.
+12-18 21:41:21.679  3427  3427 I Ads     : JS: The jsLoaded GMSG has been sent (https://googleads.g.doubleclick.net/mads/static/sdk/native/sdk-core-v40.html:1123)
+12-18 21:41:21.779  3427  3427 E Ads     : JS: Refused to get unsafe header "X-Afma-Gcache-IsGcacheHit" (https://www.gstatic.com/mysidia/40ac1ac94340c1e30137f268a45c6d46.js?tag=addon/rewarded_video:506)
+12-18 21:41:21.779  3427  3427 E Ads     : JS: Refused to get unsafe header "X-Afma-Gcache-IsDownloaded" (https://www.gstatic.com/mysidia/40ac1ac94340c1e30137f268a45c6d46.js?tag=addon/rewarded_video:506)
+12-18 21:41:21.779  3427  3427 E Ads     : JS: Refused to get unsafe header "X-Afma-Gcache-CachedBytes" (https://www.gstatic.com/mysidia/40ac1ac94340c1e30137f268a45c6d46.js?tag=addon/rewarded_video:506)
+12-18 21:41:21.782  3427  3427 E Ads     : JS: Refused to get unsafe header "X-Afma-Gcache-IsGcacheHit" (https://www.gstatic.com/mysidia/40ac1ac94340c1e30137f268a45c6d46.js?tag=addon/rewarded_video:506)
+12-18 21:41:21.782  3427  3427 E Ads     : JS: Refused to get unsafe header "X-Afma-Gcache-IsDownloaded" (https://www.gstatic.com/mysidia/40ac1ac94340c1e30137f268a45c6d46.js?tag=addon/rewarded_video:506)
+12-18 21:41:21.782  3427  3427 E Ads     : JS: Refused to get unsafe header "X-Afma-Gcache-CachedBytes" (https://www.gstatic.com/mysidia/40ac1ac94340c1e30137f268a45c6d46.js?tag=addon/rewarded_video:506)

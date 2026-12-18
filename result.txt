@@ -1,0 +1,13 @@
+ok after: start
+ok after: Skip
+ok after: Contact
+ok after: EDIT:
+ok after: Add contact
+ok after: back
+ok after: home ad
+ok after: settings tab
+ok after: Export to Excel
+ok after: Watch a short ad*
+ok after: rewarded
+ok after: rewarded back
+finished
