@@ -6,7 +6,7 @@ import { File, Paths, Directory } from 'expo-file-system';
 import * as ImagePicker from 'expo-image-picker';
 import * as XLSX from 'xlsx';
 import * as LocalAuthentication from 'expo-local-authentication';
-import { Contact, requestPermissionsAsync as requestContactsPermission } from 'expo-contacts';
+import { requireOptionalNativeModule } from 'expo';
 import * as Notifications from 'expo-notifications';
 import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 
@@ -144,13 +144,12 @@ export async function authenticate(promptMessage = 'Unlock Settle') {
 }
 
 // ───────── Phone contacts ─────────
+// The phone's own picker shares just the chosen contact, so no contacts permission is needed.
+const ContactPicker = requireOptionalNativeModule('SettleContactPicker');
 export async function pickPhoneContact() {
-  const perm = await requestContactsPermission();
-  if (!perm.granted) throw new Error('Allow Settle to access contacts in your phone settings to import.');
-  const c = await Contact.presentPicker();
-  if (!c) return null;
-  const [name, phones] = await Promise.all([c.getFullName(), c.getPhones()]);
-  return { name: (name || '').trim(), phone: (phones?.[0]?.number || '').trim() };
+  if (!ContactPicker) throw new Error('Importing from contacts is not available on this device.');
+  const c = await ContactPicker.pickPhone();
+  return c ? { name: (c.name || '').trim(), phone: (c.phone || '').trim() } : null;
 }
 
 // ───────── Date picker ─────────

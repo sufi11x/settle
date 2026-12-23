@@ -68,9 +68,19 @@ PY
   [ -n "$xy" ] && adb shell input tap $xy; sleep 3; shot settings-tab; alive "settings tab" || exit 0
 }
 
+# a phone contact to import (tests the no-permission picker)
+adb shell content insert --uri content://com.android.contacts/raw_contacts --bind account_type:n: --bind account_name:n:
+RID=$(adb shell content query --uri content://com.android.contacts/raw_contacts --projection _id | tail -1 | sed 's/.*_id=//' | tr -d '\r')
+adb shell content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$RID --bind mimetype:s:vnd.android.cursor.item/name --bind data1:s:Bilal
+adb shell content insert --uri content://com.android.contacts/data --bind raw_contact_id:i:$RID --bind mimetype:s:vnd.android.cursor.item/phone_v2 --bind data1:s:03001234567
+adb shell dumpsys package $PKG | grep -i "READ_CONTACTS" > out/contacts-perm.txt || echo "no READ_CONTACTS" > out/contacts-perm.txt
 shot start; alive start || exit 0
 tap "Skip"
 tap "Contact"
+tap "Import from phone contacts"
+sleep 4; shot picker
+tap "Bilal*"
+sleep 3; shot picked; alive "contact picked" || exit 0
 tap "EDIT:"
 adb shell input text "Ali"; sleep 1
 tap "Add contact"

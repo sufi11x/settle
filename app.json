@@ -25,6 +25,7 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "blockedPermissions": [
+        "android.permission.READ_CONTACTS",
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.RECORD_AUDIO",
         "android.permission.SYSTEM_ALERT_WINDOW",
@@ -43,12 +44,6 @@
         "expo-local-authentication",
         {
           "faceIDPermission": "Allow Settle to use Face ID to unlock the app."
-        }
-      ],
-      [
-        "expo-contacts",
-        {
-          "contactsPermission": "Allow Settle to import names and numbers from your contacts."
         }
       ],
       [
