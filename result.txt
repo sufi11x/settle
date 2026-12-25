@@ -1,0 +1,25 @@
+ok after: start
+ok after: Skip
+ok after: Contact
+ok after: Import from phone contacts
+ok after: Bilal*
+ok after: contact picked
+ok after: EDIT:
+ok after: Add contact
+ok after: back
+ok after: home ad
+ok after: settings tab
+ok after: Sign in to sync & share
+ok after: EDIT:
+ok after: Send code
+ok after: App review sign-in
+ok after: EDIT:
+ok after: Sign in
+ok after: Wrong password.
+ok after: back
+ok after: back
+ok after: Export to Excel
+not found: Watch a short ad*
+ok after: rewarded
+ok after: rewarded back
+finished

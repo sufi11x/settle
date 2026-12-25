@@ -1,0 +1,22 @@
+12-25 17:24:11.074  1450  3261 I Ads     : Parental control value is stale. Refreshing.
+12-25 17:24:11.074  1450  3261 W Ads     : Play store is not installed or the service for parental controls is not available.
+12-25 17:24:11.075  1450  3261 I Ads     : Initialized AdMob in container 23.18.18 (190800-535401451)
+12-25 17:24:21.425  1450  3899 I Ads     : Initialized AdMob in container 23.18.18 (190800-535401451)
+12-25 17:24:45.130  5433  5726 I Ads     : Parental control value is stale. Refreshing.
+12-25 17:24:45.132  5433  5726 W Ads     : Play store is not installed or the service for parental controls is not available.
+12-25 17:24:45.132  5433  5726 I Ads     : Initialized AdMob in container 23.18.18 (190800-535401451)
+12-25 17:24:54.743  5335  5503 W PhenotypeConfigurationU: Update for unknown DeviceConfig package com.google.android.gms.admob [CONTEXT service_id=204 ]
+12-25 17:24:54.743  5335  5503 W PhenotypeConfigurationU: bwix: No package exists for config package: com.google.android.gms.admob
+12-25 17:25:12.688  3589  3589 I Ads     : JS: The jsLoaded GMSG has been sent (https://googleads.g.doubleclick.net/mads/static/sdk/native/sdk-core-v40.html:1123)
+12-25 17:25:12.739  3589  6312 I Ads     : This request is sent from a test device.
+12-25 17:25:12.753  3589  6308 W Ads     : Invoke Firebase method getInstance error.
+12-25 17:25:12.753  3589  6308 W Ads     : The Google Mobile Ads SDK will not integrate with Firebase. Admob/Firebase integration requires the latest Firebase SDK jar, but Firebase SDK is either missing or out of date
+12-25 17:25:12.858  3589  6279 W Ads     : Not retrying to fetch app settings
+12-25 17:25:13.111  3589  3589 I Ads     : JS: The jsLoaded GMSG has been sent (https://googleads.g.doubleclick.net/mads/static/mad/sdk/native/production/sdk-core-v40-impl.js?n=true&lv=sdk_20190107_RC02:1116)
+12-25 17:25:13.125  3589  6311 I Ads     : SDK version: afma-sdk-a-v263305000.263305000.0
+12-25 17:25:13.125  3589  6311 I Ads     : HTTP timeout: 60000 milliseconds.
+12-25 17:25:13.682  3589  6281 I Ads     : Ad failed to load : 3
+12-25 17:26:40.871  3589  6312 I Ads     : This request is sent from a test device.
+12-25 17:26:41.085  3589  7030 I Ads     : SDK version: afma-sdk-a-v263305000.263305000.0
+12-25 17:26:41.085  3589  7030 I Ads     : HTTP timeout: 60000 milliseconds.
+12-25 17:26:41.146  3589  3589 I Ads     : Ad failed to load : 3
