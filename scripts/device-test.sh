@@ -90,6 +90,7 @@ for i in 1 2; do adb shell input swipe 160 520 160 140 400; sleep 1; done
 sleep 10; shot home-ad; alive "home ad" || exit 0
 tab_last
 # Google Play review login: password step instead of an emailed code; a wrong password is refused
+adb shell input swipe 160 480 160 280 600; sleep 2
 tap "Sign in to sync & share"
 tap "EDIT:"
 adb shell input text "$(grep -oE "REVIEW_EMAIL = '[^']+" cloud.js | cut -d"'" -f2)"; sleep 1
@@ -100,7 +101,7 @@ adb shell input text "not-the-password"; sleep 1
 tap "Sign in"
 sleep 5; shot reviewer-wrong-password
 tap "Wrong password."
-back; sleep 1
+for k in 1 2; do adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb shell cat /sdcard/ui.xml | grep -q "App review sign-in" && back; done
 for i in 1 2 3 4; do adb shell input swipe 160 520 160 140 400; sleep 1; done
 tap "Export to Excel"
 sleep 12; shot pro-sheet
