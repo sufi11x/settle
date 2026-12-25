@@ -359,5 +359,6 @@ export function useCloud({ loaded, personal = true, data, setters, onIncoming })
     deleteAccount: wrap(deleteAccount),
     sendCode: wrap(api.sendCode),
     verifyCode: wrap(api.verifyCode),
+    reviewerSignIn: wrap(api.reviewerSignIn),
   };
 }

@@ -36,6 +36,15 @@ const check = ({ data, error }) => {
 };
 
 // ───────── Auth ─────────
+// Google Play's reviewers can't receive email codes or buy Pro, so this one account signs in
+// with a password and has Pro unlocked. The password is set in Supabase and is never in the code.
+export const REVIEW_EMAIL = 'sufyansadiq2008+review@gmail.com';
+export const isReviewer = (email) => String(email || '').trim().toLowerCase() === REVIEW_EMAIL;
+export async function reviewerSignIn(email, password) {
+  const { data, error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
+  if (error) throw new Error(/invalid login/i.test(error.message) ? 'Wrong password.' : friendly(error.message));
+  return data.session;
+}
 export async function sendCode(email) {
   check(await supabase.auth.signInWithOtp({ email: email.trim().toLowerCase(), options: { shouldCreateUser: true } }));
 }

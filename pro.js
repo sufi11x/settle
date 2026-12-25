@@ -7,6 +7,7 @@ import { Platform, Linking } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Constants from 'expo-constants';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { getSession, isReviewer, onAuthChange } from './cloud';
 
 let IAP = null;
 try {
@@ -97,6 +98,7 @@ export function usePro({ onMessage } = {}) {
   const [plans, setPlans] = useState([]);
   const [storeState, setStoreState] = useState(TEST_UNLOCK ? 'test' : 'loading'); // loading | ready | unavailable | test
   const [busy, setBusy] = useState(false);
+  const [reviewer, setReviewer] = useState(false); // Google Play review account only
   const msg = useRef(onMessage);
   msg.current = onMessage;
 
@@ -186,6 +188,11 @@ export function usePro({ onMessage } = {}) {
     };
   }, []);
 
+  useEffect(() => {
+    getSession().then((x) => setReviewer(isReviewer(x?.user?.email))).catch(() => {});
+    return onAuthChange((x) => setReviewer(isReviewer(x?.user?.email)));
+  }, []);
+
   const buy = async (plan) => {
     if (!IAP || !plan) return;
     setBusy(true);
@@ -206,5 +213,5 @@ export function usePro({ onMessage } = {}) {
     Linking.openURL(`https://play.google.com/store/account/subscriptions?package=${Constants.expoConfig?.android?.package || 'app.settle.ledger'}${sku}`).catch(() => {});
   };
 
-  return { active: !!pro.active, productId: pro.productId, ready: pro.ready, test: TEST_UNLOCK, plans, storeState, busy, buy, restore: () => refresh(false), manage };
+  return { active: !!pro.active || reviewer, productId: pro.productId, ready: pro.ready, test: TEST_UNLOCK, plans, storeState, busy, buy, restore: () => refresh(false), manage };
 }

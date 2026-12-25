@@ -51,7 +51,7 @@ import {
 import { useCloud } from './cloudSync';
 import { usePro, PRO_FEATURES, FREE_INVOICES, FREE_SHARES } from './pro';
 import { updateWidget } from './widget';
-import { reportCrash } from './cloud';
+import { isReviewer, reportCrash } from './cloud';
 import { Animated, FadeIn, FadeOut, FadeInDown, EASE, PressScale, SlidingSegmented, enterRow, rowLayout, useCountUp, usePop, useLift } from './motion';
 import { SlideInRight, SlideOutRight, SlideInDown, ZoomIn } from 'react-native-reanimated';
 import { AVATAR_CATEGORIES, AVATAR_COLORS } from './avatars';
@@ -2784,10 +2784,11 @@ function AuthSheet({ visible, cloud, onClose }) {
   const [step, setStep] = useState('email');
   const [email, setEmail] = useState('');
   const [code, setCode] = useState('');
+  const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   useEffect(() => {
-    if (visible) setStep('email'), setCode(''), setErr('');
+    if (visible) setStep('email'), setCode(''), setPassword(''), setErr('');
   }, [visible]);
   const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
   const run = async (fn) => {
@@ -2813,10 +2814,33 @@ function AuthSheet({ visible, cloud, onClose }) {
           {!!err && <Text style={[s.fieldNote, { color: C.neg, marginTop: -4, marginBottom: 8 }]}>{err}</Text>}
           <Pressable
             disabled={!validEmail || busy}
-            onPress={() => run(async () => (await cloud.sendCode(email), setStep('code')))}
+            onPress={() => (isReviewer(email) ? (setErr(''), setStep('password')) : run(async () => (await cloud.sendCode(email), setStep('code'))))}
             style={({ pressed }) => [s.primary, (!validEmail || busy) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
           >
             <Text style={s.primaryTxt}>{busy ? 'Sending…' : 'Send code'}</Text>
+          </Pressable>
+        </>
+      ) : step === 'password' ? (
+        <>
+          <Text style={s.sheetTitle}>App review sign-in</Text>
+          <TextInput
+            value={password}
+            onChangeText={setPassword}
+            placeholder="Password"
+            placeholderTextColor={C.faint}
+            secureTextEntry
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={s.input}
+            autoFocus
+          />
+          {!!err && <Text style={[s.fieldNote, { color: C.neg, marginTop: -4, marginBottom: 8 }]}>{err}</Text>}
+          <Pressable
+            disabled={!password || busy}
+            onPress={() => run(async () => (await cloud.reviewerSignIn(email, password), onClose()))}
+            style={({ pressed }) => [s.primary, (!password || busy) && { opacity: 0.35 }, pressed && { opacity: 0.85 }]}
+          >
+            <Text style={s.primaryTxt}>{busy ? 'Checking…' : 'Sign in'}</Text>
           </Pressable>
         </>
       ) : (
